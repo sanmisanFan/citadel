@@ -31,6 +31,12 @@ const AuthorGraph = ({
 
     const svgRoot = d3.select(canvasRef.current).select("svg");
     const rootGroup = svgRoot.select("g#root-group");
+
+      const zoom = d3.zoom().scaleExtent([1,1]).on("zoom", (event) => {
+        rootGroup.attr("transform", event.transform);
+      });
+    
+    svgRoot.call(zoom).call(zoom.transform, d3.zoomIdentity).on("dblclick.zoom", null).style("cursor", "grab");
     // Clear previous content
     rootGroup.selectAll("*").remove();
 
@@ -62,19 +68,22 @@ const AuthorGraph = ({
         `translate(${dimensions.margin.left}, ${dimensions.margin.top})`
       );
 
+      const nodes = graphData.nodes.map(d => ({ ...d}));
+      const links = graphData.links.map(d => ({...d, source: d.source?.id ?? d.source,
+          target: d.target?.id ?? d.target, }));
     // Set initial positions for nodes
-    graphData.nodes.forEach(node => {
+    nodes.forEach(node => {
       node.x = dimensions.boundedWidth / 2;
       node.y = dimensions.boundedHeight / 2;
     });
 
     // Create a force simulation
     const simulation = d3
-      .forceSimulation(graphData.nodes)
+      .forceSimulation(nodes)
       .force(
         "link",
         d3
-          .forceLink(graphData.links)
+          .forceLink(links)
           .id((d) => d.id)
           .distance(30)
       )
@@ -90,7 +99,7 @@ const AuthorGraph = ({
       .attr("stroke", "#999")
       .attr("stroke-opacity", 0.6)
       .selectAll("line")
-      .data(graphData.links)
+      .data(links)
       .join("line")
       .attr("stroke-width", d => Math.min(Math.sqrt(d.value), 5)) // Update link width based on value with a max width
       .attr("marker-end", "url(#arrowhead"+authorID+")"); // Add arrowhead to links
@@ -99,7 +108,7 @@ const AuthorGraph = ({
      // Create self-loop links
      const selfLoopLinks = graphGroup.append("g")
      .selectAll("path.loop")
-     .data(graphData.links.filter(d => d.source === d.target))
+     .data(links.filter(d => d.source === d.target))
      .join("path")
      .attr("class", "loop")
      .attr("fill", "none")
@@ -111,7 +120,7 @@ const AuthorGraph = ({
     const node = graphGroup
       .append("g")
       .selectAll("g")
-      .data(graphData.nodes)
+      .data(nodes)
       .join("g")
       .attr("cursor", "pointer");
 

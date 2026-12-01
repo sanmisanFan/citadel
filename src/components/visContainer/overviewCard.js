@@ -12,7 +12,6 @@ export const OverviewCard = ({
   author,
   venue,
   citation,
-  graphData,
   adjacencyMatrixData,
   anomalousColorScheme
 }) => {
@@ -24,8 +23,6 @@ export const OverviewCard = ({
   const [selectedYear, setSelectedYear] = useState(null);
   const [citationSources, setCitationSources] = useState([]);
   const [popoverVisible, setPopoverVisible] = useState(false);
-
-  const authorCardGraphData = JSON.parse(JSON.stringify(adjacencyMatrixData));
 
   // Helper function to get author object by ID
   const getAuthorById = (authorId) => {
@@ -225,7 +222,7 @@ export const OverviewCard = ({
                     content={<AuthorInfoCard 
                                 author={getAuthorById(author.id)}
                                 citation={citation}
-                                authorGraphData={authorCardGraphData}
+                                authorGraphData={adjacencyMatrixData}
                                 anomalous={anomalous}
                                 anomalousColorScheme={anomalousColorScheme}
                                 source={'overview'}
@@ -286,7 +283,7 @@ export const OverviewCard = ({
                         content={<AuthorInfoCard 
                                     author={getAuthorById(item.id)}
                                     citation={citation}
-                                    authorGraphData={authorCardGraphData}
+                                    authorGraphData={adjacencyMatrixData}
                                     anomalous={anomalous}
                                     anomalousColorScheme={anomalousColorScheme}
                                     source={'model'}
@@ -312,7 +309,7 @@ export const OverviewCard = ({
                       >
                         {autherGraphFlag === 'graph' && <AuthorGraph 
                           authorID={'overview'}
-                          graphData={graphData}
+                          graphData={adjacencyMatrixData}
                           author={author}
                           height={900}
                           graphSource={'overview'}
@@ -324,30 +321,6 @@ export const OverviewCard = ({
                         />}
                       </div>
                     </div>
-                  {/*<List
-                    style={{
-                      height: 800,
-                      overflow: 'auto'
-                    }}
-                    dataSource={hop1CitedAuthors}
-                    renderItem={(item) => (
-                      <List.Item>
-                        <Text strong>{item.name}</Text>
-                        <Text type={item.issueCount > 0 ? 'danger' : 'success'}>
-                          {item.issueCount > 0 ? `[${item.issueCount}/${item.totalCount}]` : `[${item.totalCount}]`}
-                        </Text>
-                      </List.Item>
-                    )}
-                  />*/}
-                  {/*<AdjacencyMatrixPanel 
-                    graphData={graphData}
-                    author={author}
-                    citation={citation}
-                  />*/}
-                  {/*<AuthorGraph 
-                    graphData={graphData}
-                    author={author}
-                  />*/}
               </Modal>
         </Descriptions.Item>
         <Descriptions.Item label="Most Cited Venues">

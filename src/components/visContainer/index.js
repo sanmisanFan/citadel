@@ -35,10 +35,10 @@ export const VisContainer = ({
     authorGraphDataRaw
 }) => {
 
-    const [authorGraphData, setAuthorGraphData] = useState(null);
+    //const [authorGraphData, setAuthorGraphData] = useState(null);
     const [adjacencyMatrixData, setAdjacencyMatrixData] = useState(null);
 
-    const authorGraphDataProcess = useCallback(() => {
+    /*const authorGraphDataProcess = useCallback(() => {
         if (!authorGraphDataRaw || !author) return null;
         if (!authorGraphDataRaw.nodes || !authorGraphDataRaw.links) return null;
 
@@ -63,7 +63,7 @@ export const VisContainer = ({
 
         //console.log(authorGraphDataRaw_);
         return (authorGraphDataRaw_);
-    }, [authorGraphDataRaw, author]);
+    }, [authorGraphDataRaw, author]);*/
 
     const adjacencyMatrixDataProcess = useCallback(() => {
         if (!authorGraphDataRaw || !author || !citation) return null;
@@ -95,9 +95,9 @@ export const VisContainer = ({
         return (authorGraphDataRaw_);
     }, [authorGraphDataRaw, author, citation]);
 
-    useEffect(() => {
+    /*useEffect(() => {
         setAuthorGraphData(authorGraphDataProcess());
-    }, [authorGraphDataProcess]);
+    }, [authorGraphDataProcess]);*/
 
     useEffect(() => {
         setAdjacencyMatrixData(adjacencyMatrixDataProcess());
@@ -128,7 +128,6 @@ export const VisContainer = ({
                     author={author}
                     venue={venue}
                     citation={citation}
-                    graphData={authorGraphData}
                     adjacencyMatrixData={adjacencyMatrixData}
                     anomalousColorScheme={anomalousColorScheme}
                 />
