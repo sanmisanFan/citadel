@@ -1,17 +1,19 @@
 // https://sanmisanfan.github.io/ReviewerApp-demo/
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { pdfjs } from "react-pdf";
-import { Col, Row, Spin, Upload, Input, Button, Typography, Divider, Card, Space, Alert, Modal, List } from 'antd';
+import { Spin, Upload, Input, Button, Typography, Divider, Card, Space, Alert, Modal, List } from 'antd';
 import './App.css';
-import { CloudUploadOutlined, FileTextOutlined, UserOutlined, CalendarOutlined, CheckCircleOutlined } from '@ant-design/icons';
+import { CloudUploadOutlined, FileTextOutlined, UserOutlined, CalendarOutlined, CheckCircleOutlined, ExclamationCircleOutlined } from '@ant-design/icons';
 import TextInputArray from "./components/textInputArray.js"
 
 /** React DOM Components */
 import { PDFContainer } from "./components/pdfContainer";
 import { VisContainer } from "./components/visContainer";
+import { OverviewCard } from "./components/visContainer/overviewCard";
 
 /** Import annotation configure */
 import { anomalousColorScheme } from "./annotationConfig";
+import { getReviewAnchors } from "./util/anomalyAnchor";
 
 const { Title, Text } = Typography;
 const { Dragger } = Upload;
@@ -43,17 +45,34 @@ function App() {
     const [venue, setVenue] = useState([]);
     const [authorGraph, setAuthorGraph] = useState(null);
 
-    const [currentPage, setCurrentPage] = useState(1);
-    const [activeHighlight, setActiveHighlight] = useState(null);
+    const [selection, setSelection] = useState(null);
     const [isProcessing, setIsProcessing] = useState(false);
     const [progressStatus, setProgressStatus] = useState("");
-    const [progressSteps, setProgressSteps] = useState([]);
+    const [progressDetail, setProgressDetail] = useState("");
+    const [analysisUpdates, setAnalysisUpdates] = useState([]);
+    const [analysisError, setAnalysisError] = useState(null);
     const [missingAbstracts, setMissingAbstracts] = useState([]);
     const [showMissingModal, setShowMissingModal] = useState(false);
     const [abstractPdfs, setAbstractPdfs] = useState({});
+    const reviewAnchors = useMemo(() => new Map(
+        anomalous.map(issue => [issue.id, getReviewAnchors(issue, citation)])
+    ), [anomalous, citation]);
+    const visibleSelection = useMemo(() => {
+        const visible = anomalous.filter(issue => !issue.filter);
+        if (visible.some(issue => issue.id === selection?.issueId)) return selection;
+
+        const withPassage = visible.find(issue => issue.name === "citation" &&
+            reviewAnchors.get(issue.id).some(anchor => anchor.sentence));
+        const issue = withPassage || visible[0];
+        if (!issue) return null;
+
+        const anchors = reviewAnchors.get(issue.id);
+        return { issueId: issue.id, anchor: anchors.find(anchor => anchor.sentence) || anchors[0] };
+    }, [anomalous, reviewAnchors, selection]);
 
     const uploadPdf = (file) => {
         setPdfData(file);
+        setAnalysisError(null);
         autoFillMetadata(file);
     };
 
@@ -86,51 +105,63 @@ function App() {
         }
     };
 
-    const onSubmit = () => {
+    const handleSubmit = () => {
+        setIsProcessing(true);
+        setProgressStatus("Connecting to server…");
+        setProgressDetail("");
+        setAnalysisUpdates([]);
+        setAnalysisError(null);
+
         const ws = new WebSocket(`${WS_URL}/ws/process_pdf`);
-        //TODO: add validation for each metadata field
-        console.log(pdfData, title, authors, year);
+        let finished = false;
 
-        ws.onopen = () => {
-            ws.send(JSON.stringify({
-                title,
-                authors,
-                year,
-
-            }));
-
-            ws.send(JSON.stringify({
-                filename: pdfData.name,
-                mime_type: pdfData.type,
-                size: pdfData.size,
-            }));
-
-            pdfData.arrayBuffer().then((buffer) => {
-                ws.binaryType = "arraybuffer";
-                ws.send(buffer);
-            });
+        const fail = (message) => {
+            if (finished) return;
+            finished = true;
+            setAnalysisError(message);
+            setIsProcessing(false);
+            if (ws.readyState === WebSocket.OPEN) ws.close();
         };
 
-        ws.onmessage = (e) => {
-            const data = JSON.parse(e.data);
-            console.log(data);
+        ws.onopen = async () => {
+            setProgressStatus("Uploading the PDF…");
+            try {
+                const buffer = await pdfData.arrayBuffer();
+                if (finished) return;
+                ws.send(JSON.stringify({ title, authors, year }));
+                ws.send(JSON.stringify({
+                    filename: pdfData.name,
+                    mime_type: pdfData.type,
+                    size: pdfData.size,
+                }));
+                ws.send(buffer);
+            } catch {
+                fail("The PDF could not be uploaded. Please try again.");
+            }
+        };
 
-            // Handle progress messages
+        ws.onmessage = (event) => {
+            if (finished) return;
+            const data = JSON.parse(event.data);
             if (data.type === "info") {
                 setProgressStatus(data.msg);
-                setProgressSteps(prev => [...prev, { msg: data.msg, time: new Date().toLocaleTimeString() }]);
+                setProgressDetail("");
                 return;
             }
-
-            // Handle backend error messages
+            if (data.type === "progress") {
+                setProgressDetail(data.msg);
+                return;
+            }
+            if (data.type === "summary" || data.type === "warning") {
+                setAnalysisUpdates(prev => [...prev, { type: data.type, msg: data.msg }]);
+                return;
+            }
             if (data.type === "error") {
-                console.error("Backend error:", data.msg);
-                setProgressStatus(`Error: ${data.msg}`);
-                setIsProcessing(false);
+                fail(data.msg);
                 return;
             }
 
-            if (data !== null && data.type === "end") {
+            if (data.type === "end") {
                 const results = data.results;
 
                 const citationRaw = results.citations;
@@ -153,14 +184,11 @@ function App() {
                     );
                 });
 
-                console.log("citationsList", citationsList);
-                console.log("authorList", authorRaw);
-                console.log("venueList", venueRaw);
-
                 const anomalousList = anomalousRaw.identifiedIssue;
                 anomalousList.forEach((e) => { e.filter = false; });
 
                 setAnomalous(anomalousList);
+                setSelection(null);
                 setAuthor(authorRaw);
                 setVenue(venueRaw);
                 setCitation(citationsList);
@@ -177,6 +205,7 @@ function App() {
                     }));
                 setMissingAbstracts(papersWithoutAbstract);
 
+                finished = true;
                 setIsProcessing(false);
                 setIsProcessed(true);
 
@@ -187,26 +216,8 @@ function App() {
             }
         };
 
-        ws.onerror = (error) => {
-            console.error("WebSocket error:", error);
-            setIsProcessing(false);
-            setProgressStatus("Connection error. Please try again.");
-        };
-
-        ws.onclose = (event) => {
-            if (!isProcessed) {
-                const reason = event.reason ? `: ${event.reason}` : "";
-                setProgressStatus(`Connection closed${reason}`);
-                setIsProcessing(false);
-            }
-        };
-    };
-
-    const handleSubmit = () => {
-        setIsProcessing(true);
-        setProgressStatus("Connecting to server...");
-        setProgressSteps([]);
-        onSubmit();
+        ws.onerror = () => fail("Could not connect to the analysis server. Please try again.");
+        ws.onclose = (event) => fail(event.reason || "The analysis connection closed. Please try again.");
     };
 
     return (
@@ -234,6 +245,7 @@ function App() {
 
                                     <Dragger
                                         className="pdf-dragger"
+                                        disabled={isProcessing}
                                         multiple={false}
                                         accept=".pdf"
                                         showUploadList={false}
@@ -334,24 +346,38 @@ function App() {
 
                                         {/* Submit Section */}
                                         <div className="submit-section">
+                                            {analysisError && (
+                                                <Alert type="error" message={analysisError} showIcon />
+                                            )}
                                             {isProcessing ? (
                                                 <div className="processing-state">
-                                                    <Spin size="large" />
-                                                    <div className="progress-info">
-                                                        <Text strong className="progress-status">
-                                                            {progressStatus}
-                                                        </Text>
-                                                        <div className="progress-steps">
-                                                            {progressSteps.slice(-5).map((step, idx) => (
-                                                                <div key={idx} className="progress-step">
-                                                                    <CheckCircleOutlined className="step-icon" />
-                                                                    <Text type="secondary" className="step-text">
-                                                                        {step.msg}
-                                                                    </Text>
-                                                                </div>
-                                                            ))}
+                                                    <div className="progress-current">
+                                                        <Spin size="small" />
+                                                        <div>
+                                                            <Text strong className="progress-status" role="status">
+                                                                {progressStatus}
+                                                            </Text>
+                                                            {progressDetail && (
+                                                                <Text type="secondary" className="progress-detail">
+                                                                    {progressDetail}
+                                                                </Text>
+                                                            )}
                                                         </div>
                                                     </div>
+                                                    {analysisUpdates.length > 0 && (
+                                                        <ul className="progress-steps" aria-label="Analysis updates">
+                                                            {analysisUpdates.map(({ type, msg }) => (
+                                                                <li key={msg} className="progress-step">
+                                                                    {type === "warning" ? (
+                                                                        <ExclamationCircleOutlined className="step-warning" aria-hidden="true" />
+                                                                    ) : (
+                                                                        <CheckCircleOutlined className="step-icon" aria-hidden="true" />
+                                                                    )}
+                                                                    <Text className="step-text">{msg}</Text>
+                                                                </li>
+                                                            ))}
+                                                        </ul>
+                                                    )}
                                                 </div>
                                             ) : (
                                                 <Button
@@ -380,36 +406,36 @@ function App() {
                 )}
 
                 {isProcessed && (
-                    <div className="mainContainer">
-                        <Row>
-                            <Col span={14}>
-                                {pdfData !== null && <PDFContainer
-                                    file={pdfData}
-                                    citation={citation}
-                                    anomalous={anomalous}
-                                    anomalousColorScheme={anomalousColorScheme}
-                                    currentPage={currentPage}
-                                    setCurrentPage={setCurrentPage}
-                                    activeHighlight={activeHighlight}
-                                    setActiveHighlight={setActiveHighlight}
-                                    setAnomalous={setAnomalous}
-                                />}
-                            </Col>
-                            <Col span={10}>
-                                <VisContainer
-                                    file={pdfData}
-                                    citation={citation}
-                                    author={author}
-                                    venue={venue}
-                                    anomalous={anomalous}
-                                    anomalousColorScheme={anomalousColorScheme}
-                                    currentPage={currentPage}
-                                    activeHighlight={activeHighlight}
-                                    setActiveHighlight={setActiveHighlight}
-                                    authorGraphDataRaw={authorGraph}
-                                />
-                            </Col>
-                        </Row>
+                    <div className="review-workspace">
+                        <div className="review-manuscript">
+                            <OverviewCard
+                                anomalous={anomalous}
+                                author={author}
+                                venue={venue}
+                                citation={citation}
+                                authorGraphDataRaw={authorGraph}
+                                anomalousColorScheme={anomalousColorScheme}
+                            />
+                            <PDFContainer
+                                file={pdfData}
+                                anomalous={anomalous}
+                                reviewAnchors={reviewAnchors}
+                                anomalousColorScheme={anomalousColorScheme}
+                                selection={visibleSelection}
+                                setSelection={setSelection}
+                            />
+                        </div>
+                        <VisContainer
+                            citation={citation}
+                            author={author}
+                            venue={venue}
+                            anomalous={anomalous}
+                            reviewAnchors={reviewAnchors}
+                            setAnomalous={setAnomalous}
+                            anomalousColorScheme={anomalousColorScheme}
+                            selection={visibleSelection}
+                            setSelection={setSelection}
+                        />
                     </div>
                 )}
 
