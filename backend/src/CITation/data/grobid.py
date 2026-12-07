@@ -320,48 +320,34 @@ def reconstruct_raw_reference(ref: ParsedReference) -> str:
     return ". ".join(parts) if parts else ""
 
 
-def extract_citation_mentions_with_grobid(
-    pdf_content: bytes,
-) -> Tuple[dict[int, list[dict]], dict[str, int]]:
-    """
-    Extract citation mentions (in-text citations) from PDF using grobid.
+def fetch_fulltext_tei(pdf_content: bytes) -> str | None:
+    """GROBID's fulltext TEI for a PDF, or None if GROBID failed.
 
-    This uses the fulltext endpoint which provides citation context.
-
-    Args:
-        pdf_content: Raw PDF file bytes
-
-    Returns:
-        Tuple of ``(mentions, label_map)``:
-            - ``mentions``: ``{ref_num → [{text, page, ...}, ...]}``
-            - ``label_map``: ``{biblStruct xml:id → visible PDF label}``,
-              harvested from the same response. Feed this back into
-              :func:`extract_references_with_grobid` to anchor bibliography
-              ref_ids to the source PDF numbering even when GROBID drops a
-              biblStruct entry.
+    One request serves every fulltext parser: parse_citation_mentions and
+    extract_target_to_label_map (in-text citation markers, which need ``ref``
+    and ``p`` coordinates) and parse_formula_coordinates (``formula``).
     """
     url = f"{GROBID_URL}/api/processFulltextDocument"
-
     try:
         response = cache.request(
             "grobid",
             "POST",
             url,
             files={"input": ("paper.pdf", pdf_content, "application/pdf")},
-            data={"consolidateCitations": "0", "teiCoordinates": ["ref", "p"]},
+            data={
+                "consolidateCitations": "0",
+                "teiCoordinates": ["formula", "ref", "p"],
+            },
             timeout=GROBID_TIMEOUT,
             cache_statuses=(200, 204),
         )
-
-        if response.status_code != 200:
-            return {}, {}
-
-        return parse_citation_mentions(response.text), extract_target_to_label_map(
-            response.text
-        )
-
-    except requests.RequestException:
-        return {}, {}
+    except requests.RequestException as e:
+        print(f"DEBUG grobid: fulltext request failed: {e}")
+        return None
+    if response.status_code != 200:
+        print(f"DEBUG grobid: fulltext request returned {response.status_code}")
+        return None
+    return response.text
 
 
 def _parse_coord_boxes(coords: str) -> list[dict]:
@@ -573,46 +559,6 @@ def parse_citation_mentions(tei_xml: str) -> dict[int, list[dict]]:
             )
 
     return mentions
-
-
-def extract_formula_coordinates_with_grobid(pdf_content: bytes) -> list[dict]:
-    """
-    Extract formula/equation coordinates from PDF using grobid.
-    This includes statistical test notations like F(2,46) = 4, p < .01
-
-    Args:
-        pdf_content: Raw PDF file bytes
-
-    Returns:
-        List of dicts with 'text', 'page', 'x', 'y', 'width', 'height'
-    """
-    url = f"{GROBID_URL}/api/processFulltextDocument"
-
-    try:
-        response = cache.request(
-            "grobid",
-            "POST",
-            url,
-            files={"input": ("paper.pdf", pdf_content, "application/pdf")},
-            data={
-                "teiCoordinates": ["formula", "ref", "p"],
-                "includeRawAffiliations": "0",
-            },
-            timeout=GROBID_TIMEOUT,
-            cache_statuses=(200, 204),
-        )
-
-        if response.status_code != 200:
-            print(
-                f"DEBUG grobid: Formula extraction failed with status {response.status_code}"
-            )
-            return []
-
-        return parse_formula_coordinates(response.text)
-
-    except requests.RequestException as e:
-        print(f"DEBUG grobid: Formula extraction request failed: {e}")
-        return []
 
 
 def parse_formula_coordinates(tei_xml: str) -> list[dict]:

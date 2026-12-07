@@ -26,8 +26,10 @@ from .data.citation_graph_builder import author_citation_counts, build_author_gr
 from .data.grobid import (
     is_grobid_available,
     extract_references_with_grobid,
-    extract_citation_mentions_with_grobid,
-    extract_formula_coordinates_with_grobid,
+    extract_target_to_label_map,
+    fetch_fulltext_tei,
+    parse_citation_mentions,
+    parse_formula_coordinates,
     extract_abstract_with_grobid,
 )
 from . import cache, llm
@@ -149,10 +151,13 @@ def extract_references_grobid_with_fallback(
         progress_fn: Function to report progress
 
     Returns:
-        Tuple of (parsed_references, reference_mentions, md_text or None)
+        Tuple of (parsed_references, reference_mentions, md_text or None,
+        fulltext TEI or None). The TEI is GROBID's fulltext response, kept so
+        later steps (formula coordinates) don't ask GROBID for it again.
     """
     use_grobid = is_grobid_available()
     md_text = None  # Only create markdown if needed
+    fulltext_tei = None
 
     if use_grobid:
         progress_fn("info", "Extracting references with grobid...")
@@ -163,8 +168,12 @@ def extract_references_grobid_with_fallback(
             # the source PDF numbering when GROBID drops a non-publication
             # biblStruct entry (which leaves the survivors unlabelled and
             # shifts the enumerate-index fallback by one).
-            reference_mentions, label_map = extract_citation_mentions_with_grobid(
-                pdf_content
+            fulltext_tei = fetch_fulltext_tei(pdf_content)
+            reference_mentions = (
+                parse_citation_mentions(fulltext_tei) if fulltext_tei else {}
+            )
+            label_map = (
+                extract_target_to_label_map(fulltext_tei) if fulltext_tei else {}
             )
             parsed_refs, raw_refs = extract_references_with_grobid(
                 pdf_content, label_map=label_map
@@ -183,7 +192,7 @@ def extract_references_grobid_with_fallback(
                     md_text = pdf_to_md_cascading(pdf_content)
                     reference_mentions, _ = process_markdown_string(md_text)
 
-                return parsed_refs, reference_mentions, md_text
+                return parsed_refs, reference_mentions, md_text, fulltext_tei
             else:
                 print(
                     "DEBUG: Grobid returned no references, falling back to markdown+GPT"
@@ -201,7 +210,7 @@ def extract_references_grobid_with_fallback(
     progress_fn("info", "Parsing references with GPT...")
     parsed_refs = parse_references(gpt_client, raw_references)
 
-    return parsed_refs, reference_mentions, md_text
+    return parsed_refs, reference_mentions, md_text, fulltext_tei
 
 
 if not llm.has_token():
@@ -276,7 +285,7 @@ async def process_pdf_ws(ws: WebSocket):
         # Markdown is only created if needed (grobid fallback); pdf_to_md_cascading
         # prefers olmocr and falls back to pymupdf4llm.
         t0 = time()
-        parsed, reference_mentions, md_text = await asyncio.to_thread(
+        parsed, reference_mentions, md_text, fulltext_tei = await asyncio.to_thread(
             extract_references_grobid_with_fallback,
             contents,
             gpt_client,
@@ -336,11 +345,8 @@ async def process_pdf_ws(ws: WebSocket):
         # Extract formula coordinates from GROBID for precise highlighting
         DEBUG_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
         formula_coords = None
-        if is_grobid_available():
-            print("DEBUG: Extracting formula coordinates from GROBID...")
-            formula_coords = await asyncio.to_thread(
-                extract_formula_coordinates_with_grobid, contents
-            )
+        if fulltext_tei:
+            formula_coords = parse_formula_coordinates(fulltext_tei)
             print(
                 f"DEBUG: Found {len(formula_coords) if formula_coords else 0} formula coordinates from GROBID"
             )
