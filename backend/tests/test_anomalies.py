@@ -282,47 +282,20 @@ def test_generate_scc_anomalies_collects_all_anchor_pages_and_keeps_primary_page
     assert [anchor["page"] for anchor in issue["anchors"]] == [3, 7]
 
 
-def test_mark_cited_issues_sets_flags_and_marker_positions():
-    occ = {
-        "page": 2,
-        "marker_bbox": {"x": 1, "y": 2, "width": 3, "height": 4},
-        "page_width": 600,
-        "page_height": 800,
-        "ref_label": "[1]",
-        "char_offset": 0,
-    }
-    citations = {
-        "citation-1": {
-            "reference_mentions": [{"text": "a", "occurrences": [occ, occ]}]
-        },
-        "citation-2": {"reference_mentions": [{"text": "b"}]},  # no marker positions
-        "citation-3": {},
-    }
+def test_mark_cited_issues_sets_id_and_has_issue():
+    citations = {"citation-1": {}, "citation-2": {}, "citation-3": {}}
     anomalous = {
         "identifiedIssue": [
             {"id": "issue-1", "paper": ["citation-1"]},
             {"id": "issue-2", "paper": ["citation-1", "citation-2"]},
-            {"id": "issue-3"},  # e.g. a statistical issue with no paper
+            {"id": "issue-3", "paper": []},  # e.g. a statistical issue
         ]
     }
 
     mark_cited_issues(citations, anomalous)
 
-    c1, c2, c3 = (
-        citations["citation-1"],
-        citations["citation-2"],
-        citations["citation-3"],
-    )
-    assert (c1["id"], c1["has_issue"]) == ("citation-1", True)
-    assert len(c1["cite_positions"]) == 2
-    assert c1["cite_positions"][0] == {
-        "page": 2,
-        "bbox": occ["marker_bbox"],
-        "page_width": 600,
-        "page_height": 800,
-        "ref_label": "[1]",
-        "has_issue": True,
-        "issues": ["issue-1", "issue-2"],
+    assert citations == {
+        "citation-1": {"id": "citation-1", "has_issue": True},
+        "citation-2": {"id": "citation-2", "has_issue": True},
+        "citation-3": {"id": "citation-3", "has_issue": False},
     }
-    assert (c2["has_issue"], c2["cite_positions"]) == (True, [])
-    assert (c3["has_issue"], c3["cite_positions"]) == (False, [])

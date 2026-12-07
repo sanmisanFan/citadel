@@ -205,6 +205,24 @@ def mark_cited_issues(citations, anomalous_data):
         ]
 
 
+def mark_cited_issues(citations, anomalous_data):
+    """Set ``id`` (its citation key) and ``has_issue`` (whether any anomaly in
+    ``anomalous_data`` names it) on every citation, in place.
+
+    Where in the manuscript each issue is lives on the issue itself, in its
+    ``anchors`` (see build_anchors_from_mention); the frontend boxes [N]
+    markers from those.
+    """
+    flagged = {
+        paper_key
+        for issue in anomalous_data.get("identifiedIssue", [])
+        for paper_key in issue.get("paper", [])
+    }
+    for citation_key, citation in citations.items():
+        citation["id"] = citation_key
+        citation["has_issue"] = citation_key in flagged
+
+
 def generate_anomalous_json(enriched_papers):
     """
     Reads an enriched papers JSON file, extracts citations with low relevancy scores (1, 2, or 3 but not 0),
