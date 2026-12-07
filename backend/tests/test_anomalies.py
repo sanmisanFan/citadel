@@ -1,10 +1,11 @@
+import re
 import pytest
 import json
 from pathlib import Path
 
+from CITation.anomalies import gpt_relevance
 from CITation.anomalies.gpt_relevance import (
-    process_citation_mentions,
-    assign_scores_to_enriched_papers,
+    score_reference_mentions,
 )
 from CITation.anomalies.author_sus import build_suspicious_authors_graph
 from CITation.anomalies.detect_anomalies import (
@@ -27,21 +28,11 @@ def load_entities():
 
 
 @pytest.mark.slow
-def test_citation_relevance(
-    sample_enriched, sample_entity_keys, sample_refs_and_mentions, gpt_client
-):
-    ref_mentions, _ = sample_refs_and_mentions
-
-    citation_assessments = process_citation_mentions(
-        ref_mentions, sample_enriched, gpt_client
-    )
-
-    updated_enriched_papers = assign_scores_to_enriched_papers(
-        sample_enriched, citation_assessments
-    )
+def test_citation_relevance(sample_enriched, gpt_client):
+    score_reference_mentions(sample_enriched, gpt_client)
 
     with open(data_dir / "updated_enriched.json", "w") as f:
-        json.dump(updated_enriched_papers, f)
+        json.dump(sample_enriched, f)
 
 
 def test_sus_authors():
@@ -95,12 +86,12 @@ def test_build_anchors_from_mention_emits_one_anchor_per_occurrence():
     assert anchors[1]["ref_label"] == "[3]"
 
 
-def test_assign_scores_preserves_occurrences_and_per_ref_page():
+def test_score_reference_mentions_preserves_occurrences_and_per_ref_page(
+    monkeypatch,
+):
     """Same paragraph carries different per-ref pages (e.g. the intro
-    paragraph that cites [21] on page 1 and [3] on page 2). A text-only
-    assessment lookup used to overwrite the page across refs and drop the
-    ``occurrences`` array entirely. Keying by (ref, text) and preserving the
-    original mention dict prevents both regressions.
+    paragraph that cites [21] on page 1 and [3] on page 2). Each ref's mention
+    keeps its own page and ``occurrences`` and gets its own score.
     """
     intro_text = (
         "Critical problems slip through: statistical inconsistencies [21], "
@@ -109,6 +100,7 @@ def test_assign_scores_preserves_occurrences_and_per_ref_page():
     enriched_papers = {
         "21": {
             "citation_key": "citation-21",
+            "abstract": "About 21.",
             "reference_mentions": [
                 {
                     "text": intro_text,
@@ -128,6 +120,7 @@ def test_assign_scores_preserves_occurrences_and_per_ref_page():
         },
         "3": {
             "citation_key": "citation-3",
+            "abstract": "About 3.",
             "reference_mentions": [
                 {
                     "text": intro_text,
@@ -146,36 +139,30 @@ def test_assign_scores_preserves_occurrences_and_per_ref_page():
             ],
         },
     }
-    citation_assessments = {
-        "21": [
-            {
-                "excerpt": intro_text,
-                "page": 1,
-                "score": 1,
-                "assessment": "Low relevance.",
-            }
-        ],
-        "3": [
-            {
-                "excerpt": intro_text,
-                "page": 2,
-                "score": 2,
-                "assessment": "Weak support.",
-            }
-        ],
+    replies = {
+        "21": '{"score": 1, "explanation": "Low relevance."}',
+        "3": '{"score": 2, "explanation": "Weak support."}',
     }
 
-    updated = assign_scores_to_enriched_papers(enriched_papers, citation_assessments)
+    def fake_chat(client, messages, **kw):
+        ref = re.search(r"citation \[(\d+)\]", messages[0]["content"]).group(1)
+        return replies[ref]
 
-    m21 = updated["21"]["reference_mentions"][0]
-    m3 = updated["3"]["reference_mentions"][0]
+    monkeypatch.setattr(gpt_relevance.llm, "chat", fake_chat)
+    original = enriched_papers["21"]["reference_mentions"][0]
+
+    assert score_reference_mentions(enriched_papers, client=None) == 2
+
+    m21 = enriched_papers["21"]["reference_mentions"][0]
+    m3 = enriched_papers["3"]["reference_mentions"][0]
 
     assert m21["page"] == 1
     assert m3["page"] == 2
     assert m21["occurrences"][0]["page"] == 1
     assert m3["occurrences"][0]["page"] == 2
-    assert m21["relevance_score"] == 1
-    assert m3["relevance_score"] == 2
+    assert (m21["relevance_score"], m21["assessment"]) == (1, "Low relevance.")
+    assert (m3["relevance_score"], m3["assessment"]) == (2, "Weak support.")
+    assert "relevance_score" not in original  # scored copies, not the originals
 
 
 def test_generate_anomalous_json_uses_first_anchor_page():

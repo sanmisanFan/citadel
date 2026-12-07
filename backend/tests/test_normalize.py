@@ -43,19 +43,35 @@ def test_parse_assessment(reply, score, explanation):
     }
 
 
-def test_process_citation_mentions_matches_int_and_str_keys(monkeypatch):
-    replies = iter(
-        ['{"score": 2, "explanation": "a"}', '{"score": 9, "explanation": "b"}']
-    )
+def test_score_reference_mentions_handles_missing_abstract_and_bad_replies(
+    monkeypatch,
+):
+    replies = iter(['{"score": 2, "explanation": "a"}', "not json"])
     monkeypatch.setattr(gpt_relevance.llm, "chat", lambda client, **kw: next(replies))
 
-    mentions = {1: [{"text": "x", "page": 3}], "2": ["y"], 5: ["no such paper"]}
-    enriched = {"1": {"abstract": "A"}, 2: {"abstract": "B"}}
-
-    out = gpt_relevance.process_citation_mentions(mentions, enriched, client=None)
-
-    assert out == {
-        "1": [{"excerpt": "x", "page": 3, "score": 2, "assessment": "a"}],
-        "2": [{"excerpt": "y", "page": 1, "score": 9, "assessment": "b"}],
+    enriched = {
+        1: {"abstract": "A", "reference_mentions": [{"text": "x", "page": 3}, "y"]},
+        "2": {"reference_mentions": [{"text": "z"}]},  # no abstract: not sent
+        3: {"abstract": "C"},  # no mentions
     }
-    json.dumps(out)  # stays serializable for the debug dump
+
+    assert gpt_relevance.score_reference_mentions(enriched, client=None) == 2
+
+    assert enriched[1]["reference_mentions"] == [
+        {"text": "x", "page": 3, "relevance_score": 2, "assessment": "a"},
+        {
+            "text": "y",
+            "page": 1,
+            "relevance_score": None,
+            "assessment": "Assessment could not be parsed.",
+        },
+    ]
+    assert enriched["2"]["reference_mentions"] == [
+        {
+            "text": "z",
+            "page": 1,
+            "relevance_score": None,
+            "assessment": "No assessment available",
+        }
+    ]
+    json.dumps(enriched)  # stays serializable for the debug dump

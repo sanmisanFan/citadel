@@ -15,8 +15,7 @@ from .data.utils import pdf_to_md_cascading, pdf_first_pages_text
 from .data.raw_ref_to_json import PaperProcessor
 from .data.process_references import process_markdown_string, parse_references
 from .anomalies.gpt_relevance import (
-    process_citation_mentions,
-    assign_scores_to_enriched_papers,
+    score_reference_mentions,
 )
 from .anomalies.author_sus import build_suspicious_authors_graph
 from .anomalies.detect_anomalies import find_anomalies, mark_cited_issues
@@ -307,18 +306,11 @@ async def process_pdf_ws(ws: WebSocket):
         progress("info", "Running relevance assessment...")
 
         t0 = time()
-        citation_assessments = await asyncio.to_thread(
-            process_citation_mentions, reference_mentions, enriched, gpt_client
-        )
-        # why not just update this in process_citation_mentions?
-        # or better yet, just keep these as separate objects?
-        updated_enriched_papers = await asyncio.to_thread(
-            assign_scores_to_enriched_papers, enriched, citation_assessments
+        assessed = await asyncio.to_thread(
+            score_reference_mentions, enriched, gpt_client
         )
         pipeline_tracker.record(
-            "relevance_assessment_gpt",
-            time() - t0,
-            {"assessments": len(citation_assessments)},
+            "relevance_assessment_gpt", time() - t0, {"mentions": assessed}
         )
 
         progress("info", "Building graphs...")
@@ -329,7 +321,7 @@ async def process_pdf_ws(ws: WebSocket):
         )
 
         anomalous_data = await asyncio.to_thread(
-            find_anomalies, updated_enriched_papers, sus_hop1_sccs, citations
+            find_anomalies, enriched, sus_hop1_sccs, citations
         )
 
         ag = await asyncio.to_thread(build_author_graph, citations)
@@ -415,7 +407,7 @@ async def process_pdf_ws(ws: WebSocket):
         # debugging: save debug outputs including pipeline summary
         await asyncio.to_thread(
             save_debug_outputs,
-            updated_enriched_papers,
+            enriched,
             citations,
             authors,
             venues,
