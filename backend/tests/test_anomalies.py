@@ -266,11 +266,14 @@ def test_generate_scc_anomalies_collects_all_anchor_pages_and_keeps_primary_page
     }
 
     anomalies = generate_scc_anomalies(
-        hop1_sccs_data,
         citations,
         enriched,
         flagged_citation_keys=set(),
         issue_ids=IssueIds(),
+        author_to_group={n["id"]: n["group"] for n in hop1_sccs_data["nodes"]},
+        manuscript_authors={
+            a for c in citations.values() if c.get("hop") == 0 for a in c["author"]
+        },
     )
 
     assert len(anomalies) == 1
@@ -347,3 +350,33 @@ def test_find_anomalies_issue_ids_are_unique_across_checks():
 def generate_statistical_anomalies_stub(issue_ids):
     # Stands in for a later check sharing the same id sequence.
     return [{"id": issue_ids.next(), "category": {"name": "stat"}}]
+
+
+def test_ring_flags_match_for_new_and_existing_issues():
+    """A reference with one ring author on the manuscript and one off it is
+    both a self-citation and a ring, whether or not it already has a
+    low-relevance issue."""
+    weak = {"text": "x", "page": 1, "relevance_score": 2, "assessment": "Weak."}
+    enriched = {
+        "1": {"citation_key": "citation-1", "reference_mentions": [weak]},
+        "2": {
+            "citation_key": "citation-2",
+            "reference_mentions": [weak | {"relevance_score": 8}],
+        },
+    }
+    both = ["me", "other"]
+    citations = {
+        "citation-0": {"hop": 0, "author": ["me"]},
+        "citation-1": {"hop": 1, "author": both},
+        "citation-2": {"hop": 1, "author": both},
+    }
+    sccs = {"nodes": [{"id": "me", "group": 1}, {"id": "other", "group": 1}]}
+
+    issues = find_anomalies(enriched, sccs, citations)["identifiedIssue"]
+
+    assert [
+        (i["paper"], i["category"]["name"], i["category"]["options"]) for i in issues
+    ] == [
+        (["citation-1"], "lowRelevancy", {"citationRing": True, "selfCitation": True}),
+        (["citation-2"], "selfCitation", {"citationRing": True, "selfCitation": True}),
+    ]
