@@ -8,7 +8,7 @@ from math import isclose
 from scipy.stats import t as t_dist, f as f_dist, chi2 as chi2_dist
 import fitz  # pymupdf
 
-from .issues import make_issue
+from .issues import IssueIds, make_issue
 
 
 def pdf_to_plain_text(pdf_bytes):
@@ -506,13 +506,13 @@ def find_matching_coordinate(test_text, formula_coords, page_num):
     return best_match
 
 
-def generate_statistical_anomalies(pdf_bytes, start_issue_id=1, tolerance=0.01, formula_coords=None):
+def generate_statistical_anomalies(pdf_bytes, issue_ids=None, tolerance=0.01, formula_coords=None):
     """
     Generate anomaly objects for invalid statistical tests.
 
     Args:
         pdf_bytes: Raw PDF bytes to extract text from
-        start_issue_id: Starting ID for issues
+        issue_ids: IssueIds shared with the other checks, so ids stay unique
         tolerance: Tolerance for p-value comparison
         formula_coords: Optional list of GROBID formula coordinates for exact bbox
 
@@ -522,7 +522,7 @@ def generate_statistical_anomalies(pdf_bytes, start_issue_id=1, tolerance=0.01, 
     # Extract text page by page
     pages = pdf_to_pages(pdf_bytes)
     issues = []
-    issue_id = start_issue_id
+    issue_ids = issue_ids or IssueIds()
 
     for page_num, raw_text in pages:
         # Preprocess the page text
@@ -613,7 +613,7 @@ def generate_statistical_anomalies(pdf_bytes, start_issue_id=1, tolerance=0.01, 
                     print(f"DEBUG stat_check: No GROBID bbox found for '{sentence}' on page {page_num}")
 
                 issue = make_issue(
-                    f"issue-stat-{issue_id}",
+                    issue_ids.next(),
                     "testFailure",
                     "Test Failure",
                     (
@@ -636,6 +636,5 @@ def generate_statistical_anomalies(pdf_bytes, start_issue_id=1, tolerance=0.01, 
                     ],
                 )
                 issues.append(issue)
-                issue_id += 1
 
     return issues

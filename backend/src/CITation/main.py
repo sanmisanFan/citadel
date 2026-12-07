@@ -20,6 +20,7 @@ from .anomalies.gpt_relevance import (
 from .anomalies.author_sus import build_suspicious_authors_graph
 from .anomalies.detect_anomalies import find_anomalies, mark_cited_issues
 from .anomalies.stat_check import generate_statistical_anomalies
+from .anomalies.issues import IssueIds
 
 from .data.citation_graph_builder import build_author_graph
 from .data.grobid import (
@@ -320,8 +321,10 @@ async def process_pdf_ws(ws: WebSocket):
             build_suspicious_authors_graph, citations
         )
 
+        # One id sequence for every check, so issue ids are unique.
+        issue_ids = IssueIds()
         anomalous_data = await asyncio.to_thread(
-            find_anomalies, enriched, sus_hop1_sccs, citations
+            find_anomalies, enriched, sus_hop1_sccs, citations, issue_ids
         )
 
         ag = await asyncio.to_thread(build_author_graph, citations)
@@ -375,7 +378,7 @@ async def process_pdf_ws(ws: WebSocket):
         stat_anomalies = await asyncio.to_thread(
             generate_statistical_anomalies,
             contents,
-            len(anomalous_data.get("identifiedIssue", [])) + 1,
+            issue_ids,
             0.01,
             formula_coords,
         )

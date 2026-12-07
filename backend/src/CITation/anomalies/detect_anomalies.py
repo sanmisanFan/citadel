@@ -1,4 +1,4 @@
-from .issues import make_issue, short_title
+from .issues import IssueIds, make_issue, short_title
 
 
 # Lowercase tokens that look like sentence terminators but aren't. The
@@ -188,7 +188,7 @@ def mark_cited_issues(citations, anomalous_data):
         citation["has_issue"] = citation_key in flagged
 
 
-def generate_anomalous_json(enriched_papers):
+def generate_anomalous_json(enriched_papers, issue_ids):
     """One "low relevancy" issue per mention scored 1-3 (0 means a bare
     reference list entry, not a weak citation).
 
@@ -196,7 +196,6 @@ def generate_anomalous_json(enriched_papers):
     """
 
     anomalous_issues = []
-    issue_id = 1
 
     for paper in enriched_papers.values():
         citation_key = paper.get("citation_key", "unknown")
@@ -212,7 +211,7 @@ def generate_anomalous_json(enriched_papers):
 
                 anomalous_issues.append(
                     make_issue(
-                        f"issue-{issue_id}",
+                        issue_ids.next(),
                         "lowRelevancy",
                         "Low Relevancy",
                         final_explanation,
@@ -221,7 +220,6 @@ def generate_anomalous_json(enriched_papers):
                         anchors=build_anchors_from_mention(mention),
                     )
                 )
-                issue_id += 1
 
     anomalous_json = {"identifiedIssue": anomalous_issues}
     return anomalous_json
@@ -285,13 +283,14 @@ def update_anomalous_with_hop1_sccs(anomalous_data, hop1_sccs_data, citations):
     return anomalous_data
 
 
-def generate_scc_anomalies(hop1_sccs_data, citations, enriched_papers, existing_issue_ids):
+def generate_scc_anomalies(
+    hop1_sccs_data, citations, enriched_papers, flagged_citation_keys, issue_ids
+):
     """
     Create anomalies for citation rings/self-citations based on SCC data,
     even if the citations don't have low relevancy scores.
     """
     anomalous_issues = []
-    issue_id = max([int(id.split("-")[1]) for id in existing_issue_ids] + [0]) + 1
 
     # Build a lookup: author -> SCC group
     author_to_group = {}
@@ -304,8 +303,6 @@ def generate_scc_anomalies(hop1_sccs_data, citations, enriched_papers, existing_
     for edge in links_data:
         scc_edges[(edge["source"], edge["target"])] = edge.get("value", 1)
 
-    # Track which citations already have anomalies
-    already_flagged = existing_issue_ids
 
     # Build a lookup from citation_key to enriched paper data
     citation_key_to_paper = {}
@@ -327,7 +324,7 @@ def generate_scc_anomalies(hop1_sccs_data, citations, enriched_papers, existing_
             continue
 
         # Skip if already has an anomaly
-        if citation_key in already_flagged:
+        if citation_key in flagged_citation_keys:
             continue
 
         cited_authors = citation.get("author", [])
@@ -372,7 +369,7 @@ def generate_scc_anomalies(hop1_sccs_data, citations, enriched_papers, existing_
 
             anomalous_issues.append(
                 make_issue(
-                    f"issue-{issue_id}",
+                    issue_ids.next(),
                     "selfCitation" if is_self_citation else "citationRing",
                     "Self Citation" if is_self_citation else "Citation Ring",
                     explanation,
@@ -384,19 +381,17 @@ def generate_scc_anomalies(hop1_sccs_data, citations, enriched_papers, existing_
                     anchors=anchors,
                 )
             )
-            issue_id += 1
 
     return anomalous_issues
 
 
-def generate_unreferenced_anomalies(enriched_papers, next_issue_id):
+def generate_unreferenced_anomalies(enriched_papers, issue_ids):
     """
     Flag references that appear in the bibliography but are never cited in the
     body of the manuscript (i.e. no reference_mentions). Returns a list of
     issues with category "unreferenced".
     """
     anomalous_issues = []
-    issue_id = next_issue_id
 
     for paper in enriched_papers.values():
         citation_key = paper.get("citation_key")
@@ -413,7 +408,7 @@ def generate_unreferenced_anomalies(enriched_papers, next_issue_id):
         )
         anomalous_issues.append(
             make_issue(
-                f"issue-{issue_id}",
+                issue_ids.next(),
                 "unreferenced",
                 "Unreferenced",
                 explanation,
@@ -425,42 +420,42 @@ def generate_unreferenced_anomalies(enriched_papers, next_issue_id):
                 paper=[citation_key],
             )
         )
-        issue_id += 1
 
     return anomalous_issues
 
 
-def find_anomalies(enriched, hop1_sccs_data, citations):
-    anomalous_data = generate_anomalous_json(enriched)
+def find_anomalies(enriched, hop1_sccs_data, citations, issue_ids=None):
+    """All citation issues: low relevance, then citation rings / self-citations
+    not already flagged, then unreferenced entries not already flagged.
+
+    Pass ``issue_ids`` to share id numbering with other checks run after this
+    one (e.g. the statistical checks).
+    """
+    issue_ids = issue_ids or IssueIds()
+    anomalous_data = generate_anomalous_json(enriched, issue_ids)
     anomalous_data = update_anomalous_with_hop1_sccs(anomalous_data, hop1_sccs_data, citations)
 
-    # Get existing issue paper IDs to avoid duplicates
-    existing_paper_ids = set()
-    for issue in anomalous_data.get("identifiedIssue", []):
-        for paper_key in issue.get("paper", []):
-            existing_paper_ids.add(paper_key)
+    def flagged_citation_keys():
+        return {
+            paper_key
+            for issue in anomalous_data["identifiedIssue"]
+            for paper_key in issue.get("paper", [])
+        }
 
     # Generate additional anomalies for SCCs not already flagged
     scc_anomalies = generate_scc_anomalies(
-        hop1_sccs_data, citations, enriched, existing_paper_ids
+        hop1_sccs_data, citations, enriched, flagged_citation_keys(), issue_ids
     )
     anomalous_data["identifiedIssue"].extend(scc_anomalies)
 
-    for issue in scc_anomalies:
-        for paper_key in issue.get("paper", []):
-            existing_paper_ids.add(paper_key)
-
     # Skip papers that already have an anomaly so we don't double-flag.
+    flagged = flagged_citation_keys()
     remaining_enriched = {
         ref_id: paper
         for ref_id, paper in enriched.items()
-        if paper.get("citation_key") not in existing_paper_ids
+        if paper.get("citation_key") not in flagged
     }
-    next_issue_id = max(
-        [int(issue["id"].split("-")[1]) for issue in anomalous_data["identifiedIssue"]]
-        + [0]
-    ) + 1
-    unreferenced = generate_unreferenced_anomalies(remaining_enriched, next_issue_id)
+    unreferenced = generate_unreferenced_anomalies(remaining_enriched, issue_ids)
     anomalous_data["identifiedIssue"].extend(unreferenced)
 
     return anomalous_data

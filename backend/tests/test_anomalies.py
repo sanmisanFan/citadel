@@ -8,6 +8,7 @@ from CITation.anomalies.gpt_relevance import (
     score_reference_mentions,
 )
 from CITation.anomalies.author_sus import build_suspicious_authors_graph
+from CITation.anomalies.issues import IssueIds
 from CITation.anomalies.detect_anomalies import (
     build_anchors_from_mention,
     mark_cited_issues,
@@ -198,7 +199,7 @@ def test_generate_anomalous_json_uses_first_anchor_page():
         }
     }
 
-    anomalous = generate_anomalous_json(enriched)
+    anomalous = generate_anomalous_json(enriched, IssueIds())
     issue = anomalous["identifiedIssue"][0]
 
     assert issue["page"] == 6
@@ -268,7 +269,8 @@ def test_generate_scc_anomalies_collects_all_anchor_pages_and_keeps_primary_page
         hop1_sccs_data,
         citations,
         enriched,
-        existing_issue_ids=set(),
+        flagged_citation_keys=set(),
+        issue_ids=IssueIds(),
     )
 
     assert len(anomalies) == 1
@@ -296,3 +298,43 @@ def test_mark_cited_issues_sets_id_and_has_issue():
         "citation-2": {"id": "citation-2", "has_issue": True},
         "citation-3": {"id": "citation-3", "has_issue": False},
     }
+
+
+def test_find_anomalies_issue_ids_are_unique_across_checks():
+    """Three low-relevance issues on citation-1, then a ring on citation-2.
+    The ring issue used to be numbered from the highest flagged *citation*
+    number (citation-1 -> issue-2), colliding with an existing issue."""
+    weak = {"text": "x", "page": 1, "relevance_score": 2, "assessment": "Weak."}
+    enriched = {
+        "1": {"citation_key": "citation-1", "reference_mentions": [weak] * 3},
+        "2": {
+            "citation_key": "citation-2",
+            "reference_mentions": [weak | {"relevance_score": 8}],
+        },
+        "3": {"citation_key": "citation-3", "reference_mentions": []},  # unreferenced
+    }
+    citations = {
+        "citation-0": {"hop": 0, "author": ["me"]},
+        "citation-1": {"hop": 1, "author": ["a"]},
+        "citation-2": {"hop": 1, "author": ["ring"]},
+        "citation-3": {"hop": 1, "author": ["b"]},
+    }
+    sccs = {"nodes": [{"id": "ring", "group": 1}], "links": []}
+    issue_ids = IssueIds()
+
+    issues = find_anomalies(enriched, sccs, citations, issue_ids)["identifiedIssue"]
+    issues += generate_statistical_anomalies_stub(issue_ids)
+
+    assert [(i["id"], i["category"]["name"]) for i in issues] == [
+        ("issue-1", "lowRelevancy"),
+        ("issue-2", "lowRelevancy"),
+        ("issue-3", "lowRelevancy"),
+        ("issue-4", "citationRing"),
+        ("issue-5", "unreferenced"),
+        ("issue-6", "stat"),
+    ]
+
+
+def generate_statistical_anomalies_stub(issue_ids):
+    # Stands in for a later check sharing the same id sequence.
+    return [{"id": issue_ids.next(), "category": {"name": "stat"}}]

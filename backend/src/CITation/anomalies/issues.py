@@ -1,5 +1,21 @@
 """Building blocks for the anomaly ("issue") objects sent to the frontend."""
 
+import itertools
+
+
+class IssueIds:
+    """Hands out issue ids ("issue-1", "issue-2", ...) for one run.
+
+    Every check that creates issues takes the same instance, so ids are unique
+    across checks; the frontend looks issues up by id.
+    """
+
+    def __init__(self):
+        self._counter = itertools.count(1)
+
+    def next(self):
+        return f"issue-{next(self._counter)}"
+
 
 def make_issue(
     issue_id,
