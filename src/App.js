@@ -141,18 +141,6 @@ function App() {
 
                 const citationsList = citationRaw.filter(e => e.hop === 1 && e.has_issue);
 
-                authorRaw.forEach(author => {
-                    author.has_issue = citationsList.some(citation =>
-                        Array.isArray(citation.author) && citation.author.includes(author.id) && citation.has_issue
-                    );
-                });
-
-                venueRaw.forEach(venue => {
-                    venue.has_issue = citationsList.some(citation =>
-                        citation.venue != null && citation.venue.includes(venue.id) && citation.has_issue
-                    );
-                });
-
                 console.log("citationsList", citationsList);
                 console.log("authorList", authorRaw);
                 console.log("venueList", venueRaw);

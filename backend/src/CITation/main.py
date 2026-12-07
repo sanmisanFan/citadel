@@ -386,7 +386,7 @@ async def process_pdf_ws(ws: WebSocket):
         print(f"DEBUG: Found {len(stat_anomalies)} statistical anomalies")
 
         # updates citations in place and adds bbox coords of anamolies in pdf
-        mark_cited_issues(citations, anomalous_data)
+        mark_cited_issues(citations, authors, anomalous_data)
 
         pipeline_tracker.record(
             "build_graphs_and_anomalies",

@@ -281,23 +281,32 @@ def test_generate_scc_anomalies_collects_all_anchor_pages_and_keeps_primary_page
     assert [anchor["page"] for anchor in issue["anchors"]] == [3, 7]
 
 
-def test_mark_cited_issues_sets_id_and_has_issue():
-    citations = {"citation-1": {}, "citation-2": {}, "citation-3": {}}
+def test_mark_cited_issues_sets_citation_and_author_flags():
+    citations = {
+        "citation-0": {"hop": 0, "author": ["me"]},
+        "citation-1": {"hop": 1, "author": ["a", "b"]},
+        "citation-2": {"hop": 1, "author": ["b", "c"]},
+        "citation-3": {"hop": 2, "author": ["d"]},
+    }
+    authors = [{"id": x} for x in ("me", "a", "b", "c", "d")]
     anomalous = {
         "identifiedIssue": [
             {"id": "issue-1", "paper": ["citation-1"]},
-            {"id": "issue-2", "paper": ["citation-1", "citation-2"]},
+            {"id": "issue-2", "paper": ["citation-1", "citation-3"]},
             {"id": "issue-3", "paper": []},  # e.g. a statistical issue
         ]
     }
 
-    mark_cited_issues(citations, anomalous)
+    mark_cited_issues(citations, authors, anomalous)
 
-    assert citations == {
-        "citation-1": {"id": "citation-1", "has_issue": True},
-        "citation-2": {"id": "citation-2", "has_issue": True},
-        "citation-3": {"id": "citation-3", "has_issue": False},
+    assert {k: (c["id"], c["has_issue"]) for k, c in citations.items()} == {
+        "citation-0": ("citation-0", False),
+        "citation-1": ("citation-1", True),
+        "citation-2": ("citation-2", False),
+        "citation-3": ("citation-3", True),
     }
+    # Only authors of flagged hop-1 references count.
+    assert [a["id"] for a in authors if a["has_issue"]] == ["a", "b"]
 
 
 def test_find_anomalies_issue_ids_are_unique_across_checks():

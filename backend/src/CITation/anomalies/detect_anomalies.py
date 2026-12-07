@@ -170,9 +170,12 @@ def build_anchors_from_mention(mention: dict) -> list[dict]:
     return anchors
 
 
-def mark_cited_issues(citations, anomalous_data):
-    """Set ``id`` (its citation key) and ``has_issue`` (whether any anomaly in
-    ``anomalous_data`` names it) on every citation, in place.
+def mark_cited_issues(citations, authors, anomalous_data):
+    """Set the ``has_issue`` flags the frontend shows, in place.
+
+    Every citation gets ``id`` (its citation key) and ``has_issue`` (whether
+    any anomaly in ``anomalous_data`` names it). Every author gets
+    ``has_issue``: whether they wrote a flagged hop-1 reference.
 
     Where in the manuscript each issue is lives on the issue itself, in its
     ``anchors`` (see build_anchors_from_mention); the frontend boxes [N]
@@ -183,9 +186,15 @@ def mark_cited_issues(citations, anomalous_data):
         for issue in anomalous_data.get("identifiedIssue", [])
         for paper_key in issue.get("paper", [])
     }
+    flagged_authors = set()
     for citation_key, citation in citations.items():
         citation["id"] = citation_key
         citation["has_issue"] = citation_key in flagged
+        if citation["has_issue"] and citation.get("hop") == 1:
+            flagged_authors.update(citation.get("author", []))
+
+    for author in authors:
+        author["has_issue"] = author["id"] in flagged_authors
 
 
 def generate_anomalous_json(enriched_papers, issue_ids):
