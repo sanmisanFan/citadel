@@ -332,31 +332,8 @@ async def process_pdf_ws(ws: WebSocket):
         # Run statistical validation using plain text extracted from PDF
         progress("info", "Checking statistical tests...")
 
-        # DEBUG: Extract plain text and check what statistical tests are found
-        from .anomalies.stat_check import (
-            find_all_tests,
-            pdf_to_plain_text,
-            preprocess_text,
-        )
-
-        DEBUG_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-
-        plain_text = pdf_to_plain_text(contents)
-        preprocessed_text = preprocess_text(plain_text)
-
-        # Save plain text for debugging
-        plain_debug_path = DEBUG_OUTPUT_DIR / "paper_plain_text.txt"
-        with open(plain_debug_path, "w", encoding="utf-8") as f:
-            f.write(preprocessed_text)
-        print(f"DEBUG: Saved plain text to {plain_debug_path}")
-
-        found_tests = find_all_tests(preprocessed_text)
-        print("DEBUG: Statistical tests found in plain text:")
-        print(f"  F-tests: {found_tests['f_tests']}")
-        print(f"  t-tests: {found_tests['t_tests']}")
-        print(f"  chi-square: {found_tests['chi_square_tests']}")
-
         # Extract formula coordinates from GROBID for precise highlighting
+        DEBUG_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
         formula_coords = None
         if is_grobid_available():
             print("DEBUG: Extracting formula coordinates from GROBID...")

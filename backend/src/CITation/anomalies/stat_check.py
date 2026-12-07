@@ -11,19 +11,6 @@ import fitz  # pymupdf
 from .issues import IssueIds, make_issue
 
 
-def pdf_to_plain_text(pdf_bytes):
-    """
-    Extract plain text directly from PDF bytes.
-    This avoids markdown formatting artifacts that interfere with pattern matching.
-    """
-    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-    text = ""
-    for page in doc:
-        text += page.get_text("text")
-    doc.close()
-    return text
-
-
 def pdf_to_pages(pdf_bytes):
     """
     Extract plain text from PDF, page by page.
@@ -167,34 +154,6 @@ PATTERNS = {
 }
 
 
-def find_all_tests(text):
-    """Find all statistical tests in text."""
-    results = {
-        'f_tests': [],
-        't_tests': [],
-        'chi_square_tests': [],
-        'correlations': [],
-    }
-
-    for pattern in PATTERNS['f_test']:
-        for match in pattern.findall(text):
-            results['f_tests'].append(match)
-
-    for pattern in PATTERNS['t_test']:
-        for match in pattern.findall(text):
-            results['t_tests'].append(match)
-
-    for pattern in PATTERNS['chi_square']:
-        for match in pattern.findall(text):
-            results['chi_square_tests'].append(match)
-
-    for pattern in PATTERNS['correlation']:
-        for match in pattern.findall(text):
-            results['correlations'].append(match)
-
-    return results
-
-
 def validate_f_test(df1, df2, f_value, p_operator, reported_p, tolerance=0.01):
     """Validate an F-test result."""
     errors = []
@@ -300,116 +259,6 @@ def validate_chi_square(df, chi_value, p_operator, reported_p, tolerance=0.01):
             errors.append(f"Computed p={computed_p:.4f} is not > {reported_p}")
 
     return is_valid, errors, computed_p
-
-
-def extract_context(text, match_str, context_chars=100):
-    """Extract surrounding context for a statistical test mention."""
-    idx = text.find(match_str)
-    if idx == -1:
-        return match_str
-    start = max(0, idx - context_chars)
-    end = min(len(text), idx + len(match_str) + context_chars)
-    context = text[start:end]
-    if start > 0:
-        context = "..." + context
-    if end < len(text):
-        context = context + "..."
-    return context
-
-
-def validate_statistics_in_text(text, tolerance=0.01):
-    """
-    Validate all statistical tests found in text.
-
-    Returns:
-        List of anomaly dictionaries for invalid tests.
-    """
-    # Preprocess text to handle encoding issues
-    text = preprocess_text(text)
-
-    anomalies = []
-    tests = find_all_tests(text)
-
-    # Validate F-tests
-    for match in tests['f_tests']:
-        if len(match) == 5:
-            df1_str, df2_str, f_val_str, p_op, p_val_str = match
-        else:
-            continue
-
-        df1 = parse_number(df1_str)
-        df2 = parse_number(df2_str)
-        f_val = parse_number(f_val_str)
-        p_val = parse_number(p_val_str)
-
-        if df1 is None or df2 is None or f_val is None or p_val is None:
-            continue
-
-        is_valid, errors, computed_p = validate_f_test(df1, df2, f_val, p_op, p_val, tolerance)
-
-        if not is_valid:
-            test_str = f"F({df1}, {df2}) = {f_val}, p {p_op} {p_val}"
-            anomalies.append({
-                "test_type": "F-test (ANOVA)",
-                "reported": test_str,
-                "errors": errors,
-                "computed_p": computed_p,
-                "sentence": test_str,
-            })
-
-    # Validate t-tests
-    for match in tests['t_tests']:
-        if len(match) == 4:
-            df_str, t_val_str, p_op, p_val_str = match
-        else:
-            continue
-
-        df = parse_number(df_str)
-        t_val = parse_number(t_val_str)
-        p_val = parse_number(p_val_str)
-
-        if df is None or t_val is None or p_val is None:
-            continue
-
-        is_valid, errors, computed_p = validate_t_test(df, t_val, p_op, p_val, tolerance)
-
-        if not is_valid:
-            test_str = f"t({df}) = {t_val}, p {p_op} {p_val}"
-            anomalies.append({
-                "test_type": "t-test",
-                "reported": test_str,
-                "errors": errors,
-                "computed_p": computed_p,
-                "sentence": test_str,
-            })
-
-    # Validate chi-square tests
-    for match in tests['chi_square_tests']:
-        if len(match) == 4:
-            df_str, chi_val_str, p_op, p_val_str = match
-        else:
-            continue
-
-        df = parse_number(df_str)
-        chi_val = parse_number(chi_val_str)
-        p_val = parse_number(p_val_str)
-
-        if df is None or chi_val is None or p_val is None:
-            continue
-
-        is_valid, errors, computed_p = validate_chi_square(df, chi_val, p_op, p_val, tolerance)
-
-        if not is_valid:
-            test_str = f"χ²({df}) = {chi_val}, p {p_op} {p_val}"
-            anomalies.append({
-                "test_type": "Chi-square test",
-                "reported": test_str,
-                "errors": errors,
-                "computed_p": computed_p,
-                "sentence": test_str,
-            })
-
-    return anomalies
 
 
 def find_tests_with_positions(text):
