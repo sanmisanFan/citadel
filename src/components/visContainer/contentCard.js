@@ -87,7 +87,7 @@ export const ContentCard = ({
               {citationObj && citationObj.cite_number}
             </Descriptions.Item>
             <Descriptions.Item label={`DOI`} span={3}>
-              {citationObj && citationObj.doi ? (<a href={citationObj.doi} target="_blank" rel="noopener noreferrer">{citationObj.doi}</a>) : 'N/A'}
+              {citationObj && citationObj.doi ? (<a href={`https://doi.org/${citationObj.doi}`} target="_blank" rel="noopener noreferrer">{citationObj.doi}</a>) : 'N/A'}
             </Descriptions.Item>
             <Descriptions.Item label={`Source`} span={3}>
             {citationObj && citationObj.source}

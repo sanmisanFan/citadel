@@ -170,6 +170,41 @@ def build_anchors_from_mention(mention: dict) -> list[dict]:
     return anchors
 
 
+def mark_cited_issues(citations, anomalous_data):
+    """Tag each citation with its anomalies and the locations of its markers.
+
+    Sets, in place, on every citation:
+      - ``id``: its citation key.
+      - ``has_issue``: whether any anomaly in ``anomalous_data`` names it.
+      - ``cite_positions``: one record per ``[N]`` marker for it in the body of
+        the manuscript (page, marker bbox, and the ids of its issues). The
+        frontend uses these to draw colored boxes around the marker glyphs
+        themselves, not around the surrounding sentence.
+    """
+    paper_to_issues: dict[str, list[str]] = {}
+    for issue in anomalous_data.get("identifiedIssue", []):
+        for paper_key in issue.get("paper", []):
+            paper_to_issues.setdefault(paper_key, []).append(issue["id"])
+
+    for citation_key, citation in citations.items():
+        issues = paper_to_issues.get(citation_key, [])
+        citation["id"] = citation_key
+        citation["has_issue"] = bool(issues)
+        citation["cite_positions"] = [
+            {
+                "page": occ.get("page"),
+                "bbox": occ.get("marker_bbox"),
+                "page_width": occ.get("page_width"),
+                "page_height": occ.get("page_height"),
+                "ref_label": occ.get("ref_label"),
+                "has_issue": bool(issues),
+                "issues": list(issues),
+            }
+            for mention in citation.get("reference_mentions", []) or []
+            for occ in mention.get("occurrences", []) or []
+        ]
+
+
 def generate_anomalous_json(enriched_papers):
     """
     Reads an enriched papers JSON file, extracts citations with low relevancy scores (1, 2, or 3 but not 0),

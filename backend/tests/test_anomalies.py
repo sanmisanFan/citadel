@@ -9,16 +9,21 @@ from CITation.anomalies.gpt_relevance import (
 from CITation.anomalies.author_sus import build_suspicious_authors_graph
 from CITation.anomalies.detect_anomalies import (
     build_anchors_from_mention,
+    mark_cited_issues,
     find_anomalies,
     generate_anomalous_json,
     generate_scc_anomalies,
 )
-from CITation.anomalies.venue_sus import detect_suspicious_venues
 
 from CITation.data.process_references import process_markdown_string
-from CITation.data.citation_graph_builder import extract_info
 
 data_dir = Path(__file__).parent / "data"
+
+
+def load_entities():
+    with open(data_dir / "entity_keys.json", "r") as f:
+        entities = json.load(f)
+    return entities["citations"], entities["authors"], entities["venues"]
 
 
 @pytest.mark.slow
@@ -39,28 +44,18 @@ def test_citation_relevance(
         json.dump(updated_enriched_papers, f)
 
 
-def test_sus_authors(test_paper_metadata):
-    with open(data_dir / "entity_keys.json", "r") as f:
-        entity_keys = json.load(f)
+def test_sus_authors():
+    citations, authors, venues = load_entities()
+    sus_hop1_sccs = build_suspicious_authors_graph(authors, citations)
 
-    citations, authors, venues = extract_info(entity_keys, test_paper_metadata)
-    suspicious_sccs_g, sus_hop1_sccs, sccs_info = build_suspicious_authors_graph(
-        authors, citations
-    )
-
-    print(suspicious_sccs_g, sus_hop1_sccs, sccs_info)
+    print(sus_hop1_sccs)
 
 
-def test_anomalies(test_paper_metadata):
+def test_anomalies():
     with open(data_dir / "updated_enriched.json", "r") as f:
         enriched = json.load(f)
-    with open(data_dir / "entity_keys.json", "r") as f:
-        entity_keys = json.load(f)
-
-    citations, authors, venues = extract_info(entity_keys, test_paper_metadata)
-    suspicious_sccs_g, sus_hop1_sccs, sccs_info = build_suspicious_authors_graph(
-        authors, citations
-    )
+    citations, authors, venues = load_entities()
+    sus_hop1_sccs = build_suspicious_authors_graph(authors, citations)
     anomalies = find_anomalies(enriched, sus_hop1_sccs, citations)
     print(anomalies)
 
@@ -152,8 +147,12 @@ def test_assign_scores_preserves_occurrences_and_per_ref_page():
         },
     }
     citation_assessments = {
-        "21": [{"excerpt": intro_text, "page": 1, "assessment": "Score: 1\nLow relevance."}],
-        "3": [{"excerpt": intro_text, "page": 2, "assessment": "Score: 2\nWeak support."}],
+        "21": [
+            {"excerpt": intro_text, "page": 1, "assessment": "Score: 1\nLow relevance."}
+        ],
+        "3": [
+            {"excerpt": intro_text, "page": 2, "assessment": "Score: 2\nWeak support."}
+        ],
     }
 
     updated = assign_scores_to_enriched_papers(enriched_papers, citation_assessments)
@@ -283,13 +282,47 @@ def test_generate_scc_anomalies_collects_all_anchor_pages_and_keeps_primary_page
     assert [anchor["page"] for anchor in issue["anchors"]] == [3, 7]
 
 
-def test_sus_venues(test_paper_metadata):
-    with open(data_dir / "entity_keys.json", "r") as f:
-        entity_keys = json.load(f)
+def test_mark_cited_issues_sets_flags_and_marker_positions():
+    occ = {
+        "page": 2,
+        "marker_bbox": {"x": 1, "y": 2, "width": 3, "height": 4},
+        "page_width": 600,
+        "page_height": 800,
+        "ref_label": "[1]",
+        "char_offset": 0,
+    }
+    citations = {
+        "citation-1": {
+            "reference_mentions": [{"text": "a", "occurrences": [occ, occ]}]
+        },
+        "citation-2": {"reference_mentions": [{"text": "b"}]},  # no marker positions
+        "citation-3": {},
+    }
+    anomalous = {
+        "identifiedIssue": [
+            {"id": "issue-1", "paper": ["citation-1"]},
+            {"id": "issue-2", "paper": ["citation-1", "citation-2"]},
+            {"id": "issue-3"},  # e.g. a statistical issue with no paper
+        ]
+    }
 
-    citations, authors, venues = extract_info(entity_keys, test_paper_metadata)
-    export_data_suspicious, export_data_hop, scc_details = detect_suspicious_venues(
-        citations, venues
+    mark_cited_issues(citations, anomalous)
+
+    c1, c2, c3 = (
+        citations["citation-1"],
+        citations["citation-2"],
+        citations["citation-3"],
     )
-
-    print(export_data_suspicious, export_data_hop, scc_details)
+    assert (c1["id"], c1["has_issue"]) == ("citation-1", True)
+    assert len(c1["cite_positions"]) == 2
+    assert c1["cite_positions"][0] == {
+        "page": 2,
+        "bbox": occ["marker_bbox"],
+        "page_width": 600,
+        "page_height": 800,
+        "ref_label": "[1]",
+        "has_issue": True,
+        "issues": ["issue-1", "issue-2"],
+    }
+    assert (c2["has_issue"], c2["cite_positions"]) == (True, [])
+    assert (c3["has_issue"], c3["cite_positions"]) == (False, [])

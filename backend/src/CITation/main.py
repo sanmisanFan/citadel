@@ -19,11 +19,10 @@ from .anomalies.gpt_relevance import (
     assign_scores_to_enriched_papers,
 )
 from .anomalies.author_sus import build_suspicious_authors_graph
-from .anomalies.detect_anomalies import find_anomalies
-from .anomalies.venue_sus import detect_suspicious_venues
+from .anomalies.detect_anomalies import find_anomalies, mark_cited_issues
 from .anomalies.stat_check import generate_statistical_anomalies
 
-from .data.citation_graph_builder import extract_info, build_author_graph
+from .data.citation_graph_builder import build_author_graph
 from .data.grobid import (
     is_grobid_available,
     extract_references_with_grobid,
@@ -296,9 +295,12 @@ async def process_pdf_ws(ws: WebSocket):
         processor = PaperProcessor(gpt_client=gpt_client)
 
         t0 = time()
-        enriched, entity_keys = await asyncio.to_thread(
-            processor.process_papers, parsed, reference_mentions
+        enriched, entities = await asyncio.to_thread(
+            processor.process_papers, parsed, reference_mentions, paper_metadata
         )
+        citations = entities["citations"]
+        authors = entities["authors"]
+        venues = entities["venues"]
         pipeline_tracker.record(
             "enrichment_s2_openalex", time() - t0, {"papers": len(enriched)}
         )
@@ -323,21 +325,12 @@ async def process_pdf_ws(ws: WebSocket):
         progress("info", "Building graphs...")
 
         t0 = time()
-        citations, authors, venues = await asyncio.to_thread(
-            extract_info, entity_keys, paper_metadata
-        )
-
-        # not used?
-        suspicious_sccs_g, sus_hop1_sccs, sccs_info = await asyncio.to_thread(
+        sus_hop1_sccs = await asyncio.to_thread(
             build_suspicious_authors_graph, authors, citations
         )
 
         anomalous_data = await asyncio.to_thread(
             find_anomalies, updated_enriched_papers, sus_hop1_sccs, citations
-        )
-        # not used?
-        export_data_suspicious, export_data_hop, scc_details = await asyncio.to_thread(
-            detect_suspicious_venues, citations, venues
         )
 
         ag = await asyncio.to_thread(build_author_graph, citations)
@@ -398,37 +391,8 @@ async def process_pdf_ws(ws: WebSocket):
         anomalous_data["identifiedIssue"].extend(stat_anomalies)
         print(f"DEBUG: Found {len(stat_anomalies)} statistical anomalies")
 
-        # Set has_issue / id / cite_positions on citations based on anomalies.
-        # cite_positions is one record per [N] marker in the body of the
-        # manuscript; the frontend uses it to draw colored boxes around the
-        # marker glyphs themselves, not around the surrounding sentence.
-        anomalous_citation_keys = set()
-        paper_to_issues: dict[str, list[str]] = {}
-        for issue in anomalous_data.get("identifiedIssue", []):
-            for paper_key in issue.get("paper", []):
-                anomalous_citation_keys.add(paper_key)
-                paper_to_issues.setdefault(paper_key, []).append(issue["id"])
-
-        for citation_key, citation in citations.items():
-            citation["id"] = citation_key
-            citation["has_issue"] = citation_key in anomalous_citation_keys
-
-            issues_for_paper = paper_to_issues.get(citation_key, [])
-            positions: list[dict] = []
-            for mention in citation.get("reference_mentions", []) or []:
-                for occ in mention.get("occurrences", []) or []:
-                    positions.append(
-                        {
-                            "page": occ.get("page"),
-                            "bbox": occ.get("marker_bbox"),
-                            "page_width": occ.get("page_width"),
-                            "page_height": occ.get("page_height"),
-                            "ref_label": occ.get("ref_label"),
-                            "has_issue": bool(issues_for_paper),
-                            "issues": list(issues_for_paper),
-                        }
-                    )
-            citation["cite_positions"] = positions
+        # updates citations in place and adds bbox coords of anamolies in pdf
+        mark_cited_issues(citations, anomalous_data)
 
         pipeline_tracker.record(
             "build_graphs_and_anomalies",

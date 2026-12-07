@@ -1,7 +1,7 @@
 from CITation.data.process_references import process_markdown_string, parse_references
 from CITation.data.raw_ref_to_json import PaperProcessor
 
-from CITation.data.citation_graph_builder import extract_info, build_author_graph
+from CITation.data.citation_graph_builder import build_author_graph
 
 from pathlib import Path
 import pytest
@@ -37,45 +37,43 @@ def test_parsing_samples(sample, gpt_client):
         json.dump(parsed, f)
 
 
-def test_sample_paper_processor(sample, gpt_client):
+def test_sample_paper_processor(sample, gpt_client, test_paper_metadata):
     reference_mentions, raw_references = process_markdown_string(sample)
     pp = PaperProcessor()
     with open(data_dir / "sample_parsed_refs.json", "r") as f:
         parsed = json.load(f)
-    enriched, entity_keys = pp.process_papers(parsed, reference_mentions)
+    enriched, entities = pp.process_papers(
+        parsed, reference_mentions, test_paper_metadata
+    )
 
     with open(data_dir / "sample_enriched.json", "w") as f:
         json.dump(enriched, f)
 
     with open(data_dir / "sample_entity_keys.json", "w") as f:
-        json.dump(entity_keys, f)
+        json.dump(entities, f)
 
 
 @pytest.mark.slow
-def test_paper_processor(test_md, gpt_client):
+def test_paper_processor(test_md, gpt_client, test_paper_metadata):
     reference_mentions, raw_references = process_markdown_string(test_md)
 
     parsed = parse_references(gpt_client, raw_references)
     pp = PaperProcessor()
-    enriched, entity_keys = pp.process_papers(parsed, reference_mentions)
+    enriched, entities = pp.process_papers(
+        parsed, reference_mentions, test_paper_metadata
+    )
 
     print(enriched)
     with open(data_dir / "enriched.json", "w") as f:
         json.dump(enriched, f)
 
     with open(data_dir / "entity_keys.json", "w") as f:
-        json.dump(entity_keys, f)
+        json.dump(entities, f)
 
 
-def test_extraction(test_paper_metadata):
+def test_author_graph():
     with open(data_dir / "entity_keys.json", "r") as f:
-        entity_keys = json.load(f)
-
-    citations, authors, venues = extract_info(entity_keys, test_paper_metadata)
-
-    print(citations)
-    print(authors)
-    print(venues)
+        citations = json.load(f)["citations"]
 
     ag = build_author_graph(citations)
     print(ag)

@@ -1,9 +1,10 @@
-import requests
-import os
-from .. import cache, llm
-import json
-from .utils import get_openalex_authors, get_openalex_refs
+from .datatypes import PaperMetadata
+from .gpt_abstract import fetch_abstract
+from .openalex import OpenAlexClient, work_abstract, work_authors, work_refs, work_venue
+from .semantic_scholar import SemanticScholarClient
+from . import openalex
 from typing import Literal
+import uuid
 
 # TODO: Make agnostic to LLM choice
 # also, is using an LLM really the best way to do this?
@@ -11,24 +12,60 @@ from typing import Literal
 # even if it is the best way to do it, do we need to run the LLM on each entry separately?
 # would not just throwing the entire dict at the LLM work fine?
 
-OPENALEX_URL = "https://api.openalex.org/works"
-SEMANTIC_SCHOLAR_URL = "https://api.semanticscholar.org/graph/v1"
-# https://api.semanticscholar.org/api-docs
-OPENALEX_CHUNK_SIZE = 100
-
 # TODO: Use Pydantic to type and validate the metadata we're getting
 MetadataSource = Literal["S2", "OpenAlex"] | None
+
+
+def _norm_orcid(orcid):
+    """'https://orcid.org/0000-0002-1825-0097' and '0000-0002-1825-0097' -> same key."""
+    if not orcid:
+        return None
+    return orcid.strip().rstrip("/").rsplit("/", 1)[-1].upper() or None
+
+
+def _norm_name(name):
+    """Case/whitespace-insensitive key for name matching."""
+    return " ".join(name.split()).casefold() if name else None
+
+
+def _norm_doi(doi):
+    if not doi:
+        return None
+    doi = doi.strip().lower()
+    for prefix in ("https://doi.org/", "http://doi.org/", "doi:"):
+        doi = doi.removeprefix(prefix)
+    return doi or None
+
+
+def _venue_type(name):
+    """Guess a venue's type from its name."""
+    name = (name or "").lower()
+    if not name:
+        return "Unknown"
+    if any(kw in name for kw in ("conference", "symposium", "workshop", "proceedings")):
+        return "Conference"
+    if any(kw in name for kw in ("journal", "transactions", "review", "letters")):
+        return "Journal"
+    if "arxiv" in name:
+        return "Preprint"
+    return "Unknown"
+
+
+def _source_str(author_names, title, venue, year):
+    """Short citation string, e.g. 'A. Smith et al. "Title", Venue, 2020.'"""
+    authors = (
+        f"{author_names[0]} et al."
+        if len(author_names) > 2
+        else ", ".join(author_names)
+    ) or "Unknown"
+    parts = [f'"{title or "Unknown title"}"', venue, year]
+    return f"{authors.rstrip('.')}. " + ", ".join(str(x) for x in parts if x) + "."
 
 
 # warns the user that the references for the paper cannot be extracted
 # TODO: ask user for location on disk or skip missing reference.
 def missing_reference_callback_debug(x):
     print(f"References for paper {x} cannot be extracted. Missing PDF.")
-
-
-# TODO: I'm pretty sure we can search by DOI / arxiv links for multiple papers at once.
-# this would really speed up the process
-# https://api.semanticscholar.org/api-docs#tag/Paper-Data/operation/post_graph_get_papers
 
 
 class PaperProcessor:
@@ -42,544 +79,125 @@ class PaperProcessor:
         self.max_retries = max_retries
         self.request_delay = request_delay
         self.missing_ref_callback = missing_ref_callback
-        self.s2_api_key: str = ""
         self.gpt_client = gpt_client
+        self.s2 = SemanticScholarClient(request_delay)
+        self.openalex = OpenAlexClient(request_delay)
 
-        if "S2_API_KEY" in os.environ and os.getenv("S2_API_KEY") != "":
-            self.s2_api_key = os.getenv("S2_API_KEY")
+        self.orcid_to_author = {}
+        self.name_to_author = {}
+        self.raw_name_to_author = {}
+        self.s2_to_author = {}
+        self.author_map = {}
+
+    def _resolve_author(self, name=None, raw_name=None, s2_id=None, orcid=None):
+        """Return the entity key for an author, merging into an existing entry when
+        ORCID, S2 id, or (normalized) name matches. Used for both hops, so an
+        author seen as a hop-1 and hop-2 author gets a single key."""
+        orcid = _norm_orcid(orcid)
+        name = " ".join(name.split()) if name else None
+        raw_name = " ".join(raw_name.split()) if raw_name else None
+        name_n, raw_n = _norm_name(name), _norm_name(raw_name)
+
+        key = (orcid and self.orcid_to_author.get(orcid)) or (
+            s2_id and self.s2_to_author.get(s2_id)
+        )
+        if not key:
+            # Name matches are weaker evidence: skip an entry whose IDs disagree.
+            for index, n in (
+                (self.name_to_author, name_n),
+                (self.name_to_author, raw_n),
+                (self.raw_name_to_author, raw_n),
+            ):
+                k = index.get(n) if n else None
+                if k:
+                    existing = self.author_map[k]
+                    if (orcid and existing["orcid"] and existing["orcid"] != orcid) or (
+                        s2_id and existing["s2_id"] and existing["s2_id"] != s2_id
+                    ):
+                        continue
+                    key = k
+                    break
+
+        if key:
+            author = self.author_map[key]
         else:
-            raise ValueError("No Semantic Scholar API key was provided.")
+            key = str(uuid.uuid4())
+            author = {"name": None, "s2_id": None, "orcid": None, "raw_name": None}
+            self.author_map[key] = author
 
-        # Optional. Without a key, OpenAlex requests draw on a small free daily
-        # budget shared by everyone on this IP address.
-        openalex_key = os.getenv("OPENALEX_API_KEY", "").strip()
-        self.openalex_auth = {"api_key": openalex_key} if openalex_key else None
-        # Set once OpenAlex answers 429; later OpenAlex calls in this run are skipped.
-        self.openalex_unavailable = False
+        # Fill gaps only; an API name replaces a placeholder copied from raw_name.
+        if name and (not author["name"] or author["name"] == author["raw_name"]):
+            author["name"] = name
+        author["raw_name"] = author["raw_name"] or raw_name
+        author["s2_id"] = author["s2_id"] or s2_id
+        author["orcid"] = author["orcid"] or orcid
+        author["name"] = author["name"] or author["raw_name"]
 
-        self.author_map = {}  # (identifier_type, identifier) -> {"author": dict, "key": str}
-        self.author_counter = 1
+        if author["orcid"]:
+            self.orcid_to_author.setdefault(author["orcid"], key)
+        if author["s2_id"]:
+            self.s2_to_author.setdefault(author["s2_id"], key)
+        for n in (name_n, _norm_name(author["name"])):
+            if n:
+                self.name_to_author.setdefault(n, key)
+        if raw_n:
+            self.raw_name_to_author.setdefault(raw_n, key)
+        return key
 
-        # Predefined mapping for fake paper authors
-        self.fake_author_mapping = {
-            "H. Solo": "Han Solo",
-            "L. Skywalker": "Luke Skywalker",
-            "O.-W. Kenobi": "Obi-Wan Kenobi",
-            "D. Smeesters": "Dirk Smeesters",
-            "J. Liu": "Jia Liu",
-            "J. Hutt": "Jabba Hutt",
-            "L. Organa": "Leia Organa",
-            "Q.-G. Jinn": "Qui-Gon Jinn",
-            "A. Skywalker": "Anakin Skywalker",
-            "M. Windu": "Mace Windu",
-            "Chewbacca": "Chewbacca",
-            "D. Vader": "Darth Vader",
-        }
+    def _merge_authors(self, parsed_authors, s2_authors, openalex_authors):
+        """Resolve a paper's author list to entity keys.
 
-    def fetch_abstract_with_gpt(self, title: str, doi: str = None) -> str | None:
+        Names and ids come from S2 when it has authors, else OpenAlex. PDF names
+        (raw_name) are paired by position: the bibliography lists the same authors
+        in the same order, possibly truncated. OpenAlex ORCIDs fill gaps in S2
+        authors only when both lists are the same length; otherwise positions may
+        not line up and an ORCID could be attached to the wrong person, which would
+        then merge two different people.
         """
-        Last resort: ask the LLM for the abstract from its training data.
-        Less reliable than S2/OpenAlex (CreateAI has no hosted web search tool).
-        """
-        if not self.gpt_client:
-            return None
-
-        identifier = f"DOI: {doi}" if doi else f"Title: {title}"
-
-        prompt = f"""Find the abstract for this academic paper:
-{identifier}
-
-If you can find the paper's abstract, return ONLY the abstract text verbatim.
-If you cannot find the abstract, return exactly: NOT_FOUND
-
-Do not include any other text, explanations, or formatting."""
-
-        try:
-            result = llm.chat(
-                self.gpt_client,
-                messages=[{"role": "user", "content": prompt}],
-                max_tokens=500,
-                temperature=0.1,
-            )
-            result = (result or "").strip()
-
-            if result == "NOT_FOUND" or len(result) < 50:
-                print(f"DEBUG: GPT fallback could not find abstract for: {title}")
-                return None
-
-            print(f"DEBUG: GPT fallback found abstract for: {title}")
-            return result
-
-        except Exception as e:
-            print(f"DEBUG: GPT fallback failed for {title}: {e}")
-            return None
-
-    def search_paper(self, title: str):
-        """Given a paper title, tries to find its entry in semantic scholar.
-        Sadly, this API endpoint only gives a small amount of all of the data we need,
-        so we hit their API again with the paperID.
-
-        Args:
-            title: Title of the paper.
-        """
-        print("DEBUG: Searching Semantic Scholar for title:", title)
-        # https://api.semanticscholar.org/api-docs/#tag/Paper-Data/operation/get_graph_paper_title_search
-
-        search_url = f"{SEMANTIC_SCHOLAR_URL}/paper/search/match"
-        params = {
-            "query": title,
-            "fields": "paperId,title,venue,year,authors",
-            "limit": 1,
-        }
-        try:
-            response = cache.request(
-                "s2",
-                "GET",
-                search_url,
-                params=params,
-                headers={"x-api-key": self.s2_api_key},
-                timeout=15,
-                max_age=cache.API_TTL,
-                cache_statuses=(200, 404),  # 404 = no title match
-                min_interval=self.request_delay,
-            )
-            print(
-                "DEBUG: Semantic Scholar search response status:", response.status_code
-            )
-            response.raise_for_status()
-            data = response.json()
-            if "data" in data and len(data["data"]) > 0:
-                first_paper = data["data"][0]
-                print("DEBUG: Found paper via title search:", first_paper)
-                return first_paper["paperId"]
-            else:
-                print("DEBUG: No results found for title search.")
-                return None
-        except Exception as e:
-            print("DEBUG: search_paper error:", e)
-            return None
-
-    # for a single paper
-    def get_paper_details(self, paper_id):
-        fields = (
-            "title,authors.name,authors.authorId,authors.externalIds,"
-            "venue,year,citationCount,fieldsOfStudy,externalIds,paperId,openAccessPdf,references,tldr"
+        api_authors = s2_authors or openalex_authors
+        orcid_fill = (
+            openalex_authors
+            if s2_authors and len(openalex_authors) == len(s2_authors)
+            else []
         )
-        print(f"DEBUG: Fetching Semantic Scholar details for paper ID: {paper_id}")
-        try:
-            response = cache.request(
-                "s2",
-                "GET",
-                f"{SEMANTIC_SCHOLAR_URL}/paper/{paper_id}",
-                params={"fields": fields},
-                headers={"x-api-key": self.s2_api_key},
-                timeout=15,
-                max_age=cache.API_TTL,
-                cache_statuses=(200, 404),
-                min_interval=self.request_delay,
-            )
-            print("DEBUG: Semantic Scholar API response status:", response.status_code)
-            response.raise_for_status()
-            data = response.json()
-            print("DEBUG: Received Semantic Scholar data:", data)
-            pdf_data = data.get("openAccessPdf", None)
-            data["pdf_url"] = None
-            if pdf_data is not None:
-                if data["openAccessPdf"]["url"] != "":
-                    data["pdf_url"] = data["openAccessPdf"]["url"]
-
-            return data
-        except requests.exceptions.RequestException as e:
-            print(f"DEBUG: API request failed for paper ID {paper_id}: {e}")
-            return None
-
-    def _s2_batch(self, ids, fields, timeout=30):
-        """POST /paper/batch with a per-paper cache.
-
-        Each id is cached on its own (with `fields`), so a paper fetched for
-        one manuscript is reused by any later batch that includes it. Only
-        uncached ids go over the network, in chunks of 500 (the S2 limit).
-        Returns a list aligned with `ids`, with None where S2 has no such
-        paper. Raises requests exceptions if a request fails.
-        """
-        found = {}
-        missing = []
-        for pid in ids:
-            hit = cache.get("s2_paper", cache.make_key(pid, fields), cache.API_TTL)
-            if hit is cache.MISSING:
-                missing.append(pid)
-            else:
-                found[pid] = hit
-        if ids:
-            print(
-                f"DEBUG: S2 batch: {len(ids) - len(missing)}/{len(ids)} papers cached"
-            )
-
-        for i in range(0, len(missing), 500):
-            chunk = missing[i : i + 500]
-            response = cache.request(
-                None,  # cached per paper below, not per request
-                "POST",
-                f"{SEMANTIC_SCHOLAR_URL}/paper/batch",
-                params={"fields": fields},
-                data=json.dumps({"ids": chunk}),
-                headers={
-                    "x-api-key": self.s2_api_key,
-                    "Content-Type": "application/json",
-                },
-                timeout=timeout,
-                min_interval=self.request_delay,
-            )
-            print("DEBUG: Semantic Scholar API response status:", response.status_code)
-            response.raise_for_status()
-            for pid, paper in zip(chunk, response.json()):
-                found[pid] = paper
-                cache.put("s2_paper", cache.make_key(pid, fields), paper)
-
-        return [found.get(pid) for pid in ids]
-
-    # for multiple papers
-    def get_s2_multi_paper_details(self, refs):
-        fields = (
-            "title,authors.name,authors.authorId,authors.externalIds,"
-            "venue,year,citationCount,fieldsOfStudy,externalIds,paperId"
-        )
-        ids = [x["paperId"] for x in refs]
-        # remove nones... apparently you can have a title but not an id in semantic scholar
-        ids = [x for x in ids if x is not None]
-        print(
-            f"DEBUG: Fetching Semantic Scholar details for multiple paper ids: {','.join(ids)}"
-        )
-
-        try:
-            return self._s2_batch(ids, fields, timeout=15)
-        except (requests.exceptions.RequestException, ValueError) as e:
-            print(f"DEBUG: API request failed for paper ID {','.join(ids)}: {e}")
-            return None
-
-    def batch_lookup_by_identifiers(self, parsed_data):
-        """
-        Batch lookup papers by DOI or arXiv ID using S2 /paper/batch endpoint.
-
-        Args:
-            parsed_data: List of parsed references with doi/arxiv_id fields
-
-        Returns:
-            Dict mapping ref_id to S2 paper data for found papers
-        """
-        fields = (
-            "title,authors.name,authors.authorId,authors.externalIds,"
-            "venue,year,citationCount,fieldsOfStudy,externalIds,paperId,openAccessPdf,references,tldr"
-        )
-
-        # Build list of identifiers and track which ref_id they belong to
-        ids = []
-        id_to_ref = {}  # Maps S2 identifier string to ref_id
-
-        for paper in parsed_data:
-            ref_id = paper.get("ref_id")
-            doi = paper.get("doi")
-            arxiv_id = paper.get("arxiv_id")
-
-            # Skip artificial papers
-            title = paper.get("title", "")
-            if "artificial reference paper" in title.lower():
-                continue
-
-            # Prefer DOI, then arXiv
-            if doi:
-                s2_id = f"DOI:{doi}"
-                ids.append(s2_id)
-                id_to_ref[s2_id] = ref_id
-            elif arxiv_id:
-                s2_id = f"ARXIV:{arxiv_id}"
-                ids.append(s2_id)
-                id_to_ref[s2_id] = ref_id
-
-        if not ids:
-            print("DEBUG: No DOIs or arXiv IDs found for batch lookup")
-            return {}
-
-        print(f"DEBUG: Batch looking up {len(ids)} papers by DOI/arXiv")
-
-        # S2 batch endpoint has a limit of 500 papers per request
-        results = {}
-        batch_size = 500
-
-        for i in range(0, len(ids), batch_size):
-            batch_ids = ids[i:i + batch_size]
-            try:
-                data = self._s2_batch(batch_ids, fields, timeout=30)
-
-                # Map results back to ref_ids
-                for j, paper_data in enumerate(data):
-                    if paper_data is not None:  # S2 returns null for not found
-                        s2_id = batch_ids[j]
-                        ref_id = id_to_ref[s2_id]
-                        # Add pdf_url from openAccessPdf
-                        pdf_data = paper_data.get("openAccessPdf")
-                        paper_data["pdf_url"] = pdf_data.get("url") if pdf_data else None
-                        results[ref_id] = paper_data
-                        print(f"DEBUG: Found paper for ref {ref_id} via batch lookup")
-
-            except (requests.exceptions.RequestException, ValueError) as e:
-                print(f"DEBUG: Batch lookup failed: {e}")
-                # Continue with what we have
-
-        print(f"DEBUG: Batch lookup found {len(results)}/{len(ids)} papers")
-        return results
-
-    def _openalex_get(self, params, timeout=15):
-        """GET OpenAlex /works through the cache and return the JSON body.
-
-        Sends OPENALEX_API_KEY when set (kept out of the cache key). Once
-        OpenAlex answers 429 (rate limit or exhausted daily budget), it is
-        skipped for the rest of this run, so failing calls aren't retried
-        dozens of times; the next run tries again. Returns None in that case.
-        Other HTTP errors raise, as before.
-        """
-        if self.openalex_unavailable:
-            return None
-        response = cache.request(
-            "openalex",
-            "GET",
-            OPENALEX_URL,
-            params=params,
-            secret_params=self.openalex_auth,
-            timeout=timeout,
-            max_age=cache.API_TTL,
-            min_interval=self.request_delay,
-        )
-        if response.status_code == 429:
-            self.openalex_unavailable = True
-            hint = "" if self.openalex_auth else " Set OPENALEX_API_KEY to use your own budget."
-            print(
-                "WARNING: OpenAlex refused the request (429), skipping OpenAlex for "
-                f"the rest of this run.{hint} Response: {response.text[:200]}"
-            )
-            return None
-        response.raise_for_status()
-        return response.json()
-
-    def get_paper_details_openalex(self, title):
-        params = {"filter": f"title.search:{title}", "per-page": 1}
-        print(f"DEBUG: Fetching OpenAlex details for title: {title}")
-        try:
-            data = self._openalex_get(params)
-            if data is None:
-                return None
-            if "results" in data and len(data["results"]) > 0:
-                print("DEBUG: Received OpenAlex data:", data["results"][0])
-                return data["results"][0]
-            else:
-                print("DEBUG: No results found on OpenAlex for title:", title)
-                return None
-        except Exception as e:
-            print(f"DEBUG: OpenAlex API request failed for title {title}: {e}")
-            return None
-
-    def batch_lookup_openalex_by_dois(self, parsed_data):
-        """
-        Batch lookup papers on OpenAlex by DOI.
-        Uses the filter=doi:doi1|doi2|doi3 syntax for efficient batch requests.
-
-        Args:
-            parsed_data: List of parsed references with doi fields
-
-        Returns:
-            Dict mapping ref_id to OpenAlex paper data for found papers
-        """
-        # Collect DOIs and map them to ref_ids
-        doi_to_ref = {}
-        for paper in parsed_data:
-            ref_id = paper.get("ref_id")
-            doi = paper.get("doi")
-            if doi and ref_id:
-                # Clean DOI - remove URL prefix if present
-                clean_doi = doi.replace("https://doi.org/", "").replace("http://doi.org/", "")
-                doi_to_ref[clean_doi] = ref_id
-
-        if not doi_to_ref:
-            print("DEBUG: No DOIs found for OpenAlex batch lookup")
-            return {}
-
-        results = {}
-        dois = list(doi_to_ref.keys())
-
-        # OpenAlex allows up to 50 DOIs per request with the filter syntax
-        batch_size = 50
-
-        print(f"DEBUG: OpenAlex batch lookup for {len(dois)} DOIs...")
-
-        for i in range(0, len(dois), batch_size):
-            batch_dois = dois[i:i + batch_size]
-            # Build filter: doi:doi1|doi2|doi3
-            doi_filter = "|".join(batch_dois)
-            params = {
-                "filter": f"doi:{doi_filter}",
-                "per-page": batch_size,
-            }
-
-            try:
-                data = self._openalex_get(params, timeout=30)
-                if data is None:
-                    break
-
-                for work in data.get("results", []):
-                    # Extract DOI from the work and map back to ref_id
-                    work_doi = work.get("doi", "")
-                    if work_doi:
-                        # OpenAlex returns DOI as full URL, clean it
-                        clean_work_doi = work_doi.replace("https://doi.org/", "").replace("http://doi.org/", "")
-                        if clean_work_doi in doi_to_ref:
-                            ref_id = doi_to_ref[clean_work_doi]
-                            results[ref_id] = work
-                            print(f"DEBUG: Found OpenAlex data for ref {ref_id} via batch DOI lookup")
-
-            except Exception as e:
-                print(f"DEBUG: OpenAlex batch DOI lookup failed: {e}")
-
-        print(f"DEBUG: OpenAlex batch lookup found {len(results)}/{len(dois)} papers")
-        return results
-
-    def _merge_authors(self, parsed_authors, s2_authors, openalex_authors=None):
-        """
-        Merge author lists, reusing entity keys if ORCID, s2_id, raw_name, or name matches.
-        """
-        merged_authors = []
-        max_length = max(len(parsed_authors), len(s2_authors))
-
-        for i in range(max_length):
+        keys = []
+        for i in range(max(len(parsed_authors), len(api_authors))):
             raw_name = parsed_authors[i] if i < len(parsed_authors) else None
-            if i < len(s2_authors) and s2_authors[i]:
-                api_author = s2_authors[i]
-            elif openalex_authors and i < len(openalex_authors):
-                api_author = openalex_authors[i]
-            else:
-                api_author = {}
-
-            name = api_author.get("name")
-            s2_id = api_author.get("authorId")
-            orcid = None
-            if api_author:
-                ext_ids = api_author.get("externalIds") or {}
-                orcid = ext_ids.get("ORCID")
-            if not orcid and openalex_authors and i < len(openalex_authors):
-                orcid = openalex_authors[i].get("orcid")
-
-            # Use fake author mapping if raw_name exists and no API name
-            mapped_name = (
-                self.fake_author_mapping.get(raw_name)
-                if raw_name and not name
-                else name
+            api = (api_authors[i] if i < len(api_authors) else None) or {}
+            orcid = (api.get("externalIds") or {}).get("ORCID") or api.get("orcid")
+            if not orcid and i < len(orcid_fill):
+                orcid = orcid_fill[i].get("orcid")
+            if not (api.get("name") or raw_name):
+                continue
+            keys.append(
+                self._resolve_author(
+                    name=api.get("name"),
+                    raw_name=raw_name,
+                    s2_id=api.get("authorId"),
+                    orcid=orcid,
+                )
             )
+        return keys
 
-            # Create a candidate author dictionary
-            candidate = {
-                "name": mapped_name or raw_name,
-                "s2_id": s2_id,
-                "orcid": orcid,
-                "raw_name": raw_name,
-            }
-
-            # Check for existing author by ORCID, s2_id, raw_name, or name
-            author_key = None
-            for identifier_type, identifier in [
-                ("orcid", orcid),
-                ("s2_id", s2_id),
-                ("raw_name", raw_name),
-                ("name", candidate["name"]),
-            ]:
-                if identifier and (identifier_type, identifier) in self.author_map:
-                    author_key = self.author_map[(identifier_type, identifier)]["key"]
-                    existing_author = self.author_map[(identifier_type, identifier)][
-                        "author"
-                    ]
-                    existing_author["name"] = (
-                        candidate["name"] or existing_author["name"]
-                    )
-                    existing_author["s2_id"] = (
-                        candidate["s2_id"] or existing_author["s2_id"]
-                    )
-                    existing_author["orcid"] = (
-                        candidate["orcid"] or existing_author["orcid"]
-                    )
-                    existing_author["raw_name"] = (
-                        candidate["raw_name"] or existing_author["raw_name"]
-                    )
-                    break
-
-            # If no match, create a new author entity
-            if not author_key:
-                author_key = f"author-{self.author_counter}"
-                self.author_counter += 1
-                # Register under all available identifiers
-                if orcid:
-                    self.author_map[("orcid", orcid)] = {
-                        "author": candidate,
-                        "key": author_key,
-                    }
-                if s2_id:
-                    self.author_map[("s2_id", s2_id)] = {
-                        "author": candidate,
-                        "key": author_key,
-                    }
-                if raw_name:
-                    self.author_map[("raw_name", raw_name)] = {
-                        "author": candidate,
-                        "key": author_key,
-                    }
-                if candidate["name"]:
-                    self.author_map[("name", candidate["name"])] = {
-                        "author": candidate,
-                        "key": author_key,
-                    }
-
-            merged_authors.append(author_key)
-
-        print("DEBUG: Merged authors (keys):", merged_authors)
-        return merged_authors
-
+    # process papers leads here, start of the processing
     def enrich_paper_data(self, parsed_data):
         print("DEBUG: Starting enrichment of GPT parsed data")
         enriched = []
 
         # First, batch lookup papers by DOI/arXiv ID on Semantic Scholar
-        batch_results = self.batch_lookup_by_identifiers(parsed_data)
+        batch_results = self.s2.lookup_by_identifiers(parsed_data)
         print(f"DEBUG: S2 batch lookup returned {len(batch_results)} results")
 
         # Also batch lookup on OpenAlex by DOI for papers that may need it
-        openalex_batch_results = self.batch_lookup_openalex_by_dois(parsed_data)
-        print(f"DEBUG: OpenAlex batch lookup returned {len(openalex_batch_results)} results")
+        openalex_batch_results = self.openalex.lookup_by_dois(parsed_data)
+        print(
+            f"DEBUG: OpenAlex batch lookup returned {len(openalex_batch_results)} results"
+        )
 
         for i, paper in enumerate(parsed_data, 1):
             title = paper.get("title")
             if not title:
                 print(f"DEBUG: Paper {i} has no title. Skipping enrichment.")
-                continue
-
-            skip_apis = "artificial reference paper" in title.lower()
-            if skip_apis:
-                print(
-                    f"DEBUG: Paper {i} with title '{title}' detected as artificial. Skipping APIs."
-                )
-                enriched_paper = {
-                    "title": paper.get("title"),
-                    "author": self._format_authors(paper.get("authors", [])),
-                    "year": paper.get("year"),
-                    "venue": paper.get("venue"),
-                    "raw_venue": paper.get("raw_venue"),
-                    "citation_count": 0,
-                    "fields_of_study": [],
-                    "external_ids": {},
-                    "semantic_scholar_id": None,
-                    "arxiv_id": paper.get("arxiv_id"),
-                    "doi": paper.get("doi"),
-                    "ref_id": paper.get("ref_id"),
-                    "is_artificial": True,
-                    "abstract": "This is not a real paper.",
-                }
-                enriched.append(enriched_paper)
                 continue
 
             # Check if we already have S2 data from batch lookup
@@ -594,301 +212,234 @@ Do not include any other text, explanations, or formatting."""
                     f"DEBUG: Searching Semantic Scholar for paper {i} with title: {title}"
                 )
                 # this gets the paper id from semantic scholar, but we need to hit their API again for the rest of the metadata.
-                paper_id = self.search_paper(title)
+                paper_id = self.s2.search_title(title)
 
                 if paper_id:
                     print(f"DEBUG: Found paper ID {paper_id} for paper {i}")
-                    s2_data = self.retry_api_call(self.get_paper_details, paper_id)
+                    s2_data = self.retry_api_call(self.s2.get_paper, paper_id)
                 else:
                     print(
                         f"DEBUG: No paper found in Semantic Scholar for paper {i} with title: {title}"
                     )
 
-            # we use openalex if 1. we don't have any data 2. we need references or 3. the authors aren't formatted correctly.
-            need_openalex_for_authors = False
-            need_openalex_for_refs = False
-            if s2_data and "authors" in s2_data:
-                for author in s2_data.get("authors", []):
-                    orcid = (author.get("externalIds") or {}).get("ORCID")
-                    if not orcid:
-                        need_openalex_for_authors = True
-                        break
-                if not s2_data.get("references"):
-                    # and s2_data.get("pdf_url") is None:
-                    # originally thought we rely on reading the pdf for references, but openalex is pretty robust wrt refs
-                    need_openalex_for_refs = True
-
+            # Use OpenAlex when S2 found nothing, has no references, or lacks ORCIDs.
+            needs_openalex = (
+                not s2_data
+                or not s2_data.get("references")
+                or any(
+                    not (a.get("externalIds") or {}).get("ORCID")
+                    for a in s2_data.get("authors") or []
+                )
+            )
             openalex_data = None
-            openalex_authors = None
-            openalex_refs = None
-            if not s2_data or need_openalex_for_authors or need_openalex_for_refs:
-                print(
-                    f"DEBUG: ORCID missing or Semantic Scholar data not available for paper {i}, attempting OpenAlex..."
-                )
-                # First check batch results
-                openalex_data = openalex_batch_results.get(ref_id)
-                if openalex_data:
-                    print(f"DEBUG: Paper {i} found via OpenAlex batch DOI lookup")
-                else:
-                    # Fall back to title search if not in batch results
-                    openalex_data = self.get_paper_details_openalex(title)
-
-                if openalex_data:
-                    if need_openalex_for_authors:
-                        openalex_authors = get_openalex_authors(openalex_data)
-
-                    if need_openalex_for_refs:
-                        openalex_refs = get_openalex_refs(openalex_data)
-
-            if s2_data:
-                merged = self._merge_data(
-                    paper, s2_data, openalex_authors, openalex_refs
-                )
-                merged["is_artificial"] = False
-                print(f"DEBUG: Merged data for paper {i}: {merged}")
-                enriched.append(merged)
-            elif openalex_data:
-                merged = self._merge_data_openalex(paper, openalex_data)
-                merged["is_artificial"] = False
-                print(f"DEBUG: Merged OpenAlex data for paper {i}: {merged}")
-                enriched.append(merged)
-            else:
-                print(
-                    f"DEBUG: No data found for paper {i} on either Semantic Scholar or OpenAlex."
-                )
-                enriched_paper = self._format_gpt_only(paper)
-                enriched_paper["is_artificial"] = False
-                enriched.append(enriched_paper)
+            if needs_openalex:
+                openalex_data = openalex_batch_results.get(
+                    ref_id
+                ) or self.openalex.search_title(title)
+            if not (s2_data or openalex_data):
+                print(f"DEBUG: No data found for paper {i} on S2 or OpenAlex.")
+            enriched.append(self._merge_data(paper, s2_data, openalex_data))
         return enriched
 
-    def _format_gpt_only(self, paper):
-        return {
-            "title": paper.get("title"),
-            "author": self._format_authors(paper.get("authors", [])),
-            "year": paper.get("year"),
-            "venue": paper.get("venue"),
-            "raw_venue": paper.get("raw_venue"),
-            "citation_count": 0,
-            "fields_of_study": [],
-            "external_ids": {},
-            "semantic_scholar_id": None,
-            "arxiv_id": paper.get("arxiv_id"),
-            "doi": paper.get("doi"),
-            "ref_id": paper.get("ref_id"),
-            "abstract": paper.get("abstract"),
-            "could_not_find": True,
-        }
+    def _merge_data(self, parsed=None, s2=None, openalex=None, hop=1):
+        """Build one paper record from the PDF parse and/or S2 and OpenAlex records.
 
-    def _format_authors(self, authors):
-        """Format authors for GPT-only cases, reusing entity keys."""
-        formatted = []
-        for raw_name in authors:
-            mapped_name = self.fake_author_mapping.get(raw_name, raw_name)
-            if ("raw_name", raw_name) in self.author_map:
-                author_key = self.author_map[("raw_name", raw_name)]["key"]
-                existing_author = self.author_map[("raw_name", raw_name)]["author"]
-                existing_author["name"] = mapped_name or existing_author["name"]
-            elif ("name", mapped_name) in self.author_map:
-                author_key = self.author_map[("name", mapped_name)]["key"]
-                existing_author = self.author_map[("name", mapped_name)]["author"]
-                existing_author["raw_name"] = raw_name or existing_author["raw_name"]
-            else:
-                author_key = f"author-{self.author_counter}"
-                self.author_counter += 1
-                author_dict = {
-                    "name": mapped_name,
-                    "s2_id": None,
-                    "orcid": None,
-                    "raw_name": raw_name,
-                }
-                self.author_map[("raw_name", raw_name)] = {
-                    "author": author_dict,
-                    "key": author_key,
-                }
-                self.author_map[("name", mapped_name)] = {
-                    "author": author_dict,
-                    "key": author_key,
-                }
-            formatted.append(author_key)
-        return formatted
-
-    def _merge_data(self, parsed, s2, openalex_authors=None, openalex_refs=None):
-        venue_full = parsed.get("venue") if "venue" in parsed else s2.get("venue")
-        raw_venue = (
-            parsed.get("raw_venue")
-            if "raw_venue" in parsed
-            else s2.get("venue", parsed.get("venue"))
-        )
-
-        refs = None
-        ref_source = None
-        if s2.get("references"):
-            refs = s2["references"]
-            ref_source = "s2"
-        elif openalex_refs:
-            refs = openalex_refs
-            ref_source = "openalex"
-
+        Used for hop-1 papers (parsed + whatever S2/OpenAlex found, possibly
+        nothing) and hop-2 references (a single S2 or OpenAlex record). Precedence
+        is S2, then OpenAlex, then the parse, except venue, which prefers the
+        parse's standardized name. Hop-1 records also get references and an
+        abstract; hop-2 records skip both (no per-reference LLM calls).
+        Returns {} for a hop-2 reference that neither source had.
         """
-        if refs is None and s2.get("pdf_url") is None:
-            # TODO: add ability to upload pdfs during this process
-            print(
-                f"WARNING: Could not extract references nor locate PDF for {s2.get('title', parsed.get('title'))}."
-            )
-        """
+        parsed, s2, oa = parsed or {}, s2 or {}, openalex or {}
+        if hop > 1 and not (s2 or oa):
+            return {}
 
-        abstract = parsed.get("abstract", None)
-        if not abstract:
-            s2_tldr = s2.get("tldr")
-            if s2_tldr:
-                abstract = s2_tldr.get("text", None)
-
-        # LLM fallback for abstract if still not found
-        if not abstract:
-            title = s2.get("title", parsed.get("title"))
-            doi = s2.get("externalIds", {}).get("DOI", parsed.get("doi"))
-            abstract = self.fetch_abstract_with_gpt(title, doi)
-
-        merged = {
-            "title": s2.get("title", parsed.get("title")),
-            "abstract": abstract,
-            "author": self._merge_authors(
-                parsed.get("authors", []), s2.get("authors", []), openalex_authors
-            ),
-            "year": s2.get("year", parsed.get("year")),
-            "venue": venue_full,
-            "raw_venue": raw_venue,
-            "citation_count": s2.get("citationCount", 0),
-            "fields_of_study": s2.get("fieldsOfStudy", []),
-            "external_ids": s2.get("externalIds", {}),
-            "semantic_scholar_id": s2.get("paperId"),
-            "references": refs,
-            "ref_source": ref_source,
-            "pdf_url": s2.get("pdf_url", None),
-            "arxiv_id": parsed.get("arxiv_id"),
-            "doi": s2.get("externalIds", {}).get("DOI", parsed.get("doi")),
-        }
-        if "ref_id" in parsed:
-            merged["ref_id"] = parsed["ref_id"]
-        print("DEBUG: _merge_data output:", merged)
-        return merged
-
-    def _merge_data_openalex(self, parsed, openalex):
-        title = openalex.get("display_name", parsed.get("title"))
-        openalex_authors = get_openalex_authors(openalex)
-        refs = get_openalex_refs(openalex)
-        ref_source = "openalex" if refs is not None else None
-
-        venue_full = (
-            parsed.get("venue")
-            if "venue" in parsed
-            else openalex.get("host_venue", {}).get("display_name")
+        s2_ext = s2.get("externalIds") or {}
+        oa_venue = work_venue(oa) if oa else None
+        title = (
+            s2.get("title")
+            or oa.get("title")
+            or oa.get("display_name")
+            or parsed.get("title")
         )
-        raw_venue = (
-            parsed.get("raw_venue")
-            if "raw_venue" in parsed
-            else openalex.get("host_venue", {}).get("display_name", parsed.get("venue"))
-        )
+        doi = _norm_doi(s2_ext.get("DOI") or oa.get("doi") or parsed.get("doi"))
 
-        # Try to get abstract from OpenAlex abstract_inverted_index
-        abstract = parsed.get("abstract")
-        if not abstract:
-            abstract_inverted = openalex.get("abstract_inverted_index")
-            if abstract_inverted:
-                # Reconstruct abstract from inverted index
-                try:
-                    word_positions = []
-                    for word, positions in abstract_inverted.items():
-                        for pos in positions:
-                            word_positions.append((pos, word))
-                    word_positions.sort(key=lambda x: x[0])
-                    abstract = " ".join(word for _, word in word_positions)
-                except Exception as e:
-                    print(f"DEBUG: Failed to reconstruct OpenAlex abstract: {e}")
-
-        # LLM fallback if still no abstract
-        if not abstract:
-            doi = openalex.get("doi", parsed.get("doi"))
-            abstract = self.fetch_abstract_with_gpt(title, doi)
+        external_ids = dict(s2_ext)
+        if oa.get("id"):
+            external_ids["OpenAlex"] = oa["id"]
+        if doi:
+            external_ids.setdefault("DOI", doi)
 
         merged = {
             "title": title,
             "author": self._merge_authors(
-                parsed.get("authors", []), [], openalex_authors
+                parsed.get("authors") or [],
+                s2.get("authors") or [],
+                work_authors(oa) if oa else [],
             ),
-            "year": openalex.get("publication_year", parsed.get("year")),
-            "venue": venue_full,
-            "raw_venue": raw_venue,
-            "citation_count": openalex.get("citation_count", 0),
-            "fields_of_study": openalex.get("concepts", []),
-            "external_ids": {"OpenAlex": openalex.get("id")},
-            "references": refs,
-            "ref_source": ref_source,
-            "semantic_scholar_id": None,
-            "pdf_url": None,
-            "arxiv_id": parsed.get("arxiv_id"),
-            "abstract": abstract,
-            "doi": openalex.get("doi", parsed.get("doi")),
+            "year": s2.get("year") or oa.get("publication_year") or parsed.get("year"),
+            "venue": parsed.get("venue") or s2.get("venue") or oa_venue,
+            "raw_venue": parsed.get("raw_venue")
+            or s2.get("venue")
+            or oa_venue
+            or parsed.get("venue"),
+            "citation_count": s2.get("citationCount") or oa.get("cited_by_count") or 0,
+            "fields_of_study": s2.get("fieldsOfStudy")
+            or [
+                c["display_name"]
+                for c in oa.get("concepts") or []
+                if c.get("display_name")
+            ],
+            "external_ids": external_ids,
+            "semantic_scholar_id": s2.get("paperId"),
+            "pdf_url": s2.get("pdf_url")
+            or (oa.get("best_oa_location") or {}).get("pdf_url"),
+            "arxiv_id": parsed.get("arxiv_id") or s2_ext.get("ArXiv"),
+            "doi": doi,
         }
         if "ref_id" in parsed:
             merged["ref_id"] = parsed["ref_id"]
-        print("DEBUG: _merge_data_openalex output:", merged)
+
+        if hop == 1:
+            if s2.get("references"):
+                merged["references"], merged["ref_source"] = s2["references"], "s2"
+            elif oa and work_refs(oa):
+                merged["references"], merged["ref_source"] = (
+                    work_refs(oa),
+                    "openalex",
+                )
+            else:
+                merged["references"], merged["ref_source"] = None, None
+
+            abstract = (
+                parsed.get("abstract")
+                or (s2.get("tldr") or {}).get("text")
+                or work_abstract(oa)
+                or fetch_abstract(self.gpt_client, title, doi)
+            )
+            merged["abstract"] = abstract
+            if not (s2 or oa):
+                merged["could_not_find"] = True
+
         return merged
 
-    def assign_entity_keys(self, enriched):
-        d = {}
-        entity_keys = {
-            "authors": {v["key"]: v["author"] for v in self.author_map.values()},
-            "citations": {},
-            "venues": {},
-        }
-        venue_key_map = {}
-        venue_counter = 1
-        citation_counter = 1
+    def assign_entity_keys(self, enriched, manuscript: PaperMetadata):
+        """Key every paper, author, and venue and build the lists the frontend uses.
 
-        for paper in enriched:
-            citation_key = f"citation-{citation_counter}"
-            citation_counter += 1
-            paper["citation_key"] = citation_key
+        Hop-1 papers and their hop-2 references get citation keys (a hop-2
+        reference that matches a known paper reuses its key). The manuscript
+        itself is added as citation-0 (hop 0); its authors are resolved through
+        the same indices as everyone else, so a manuscript author who also
+        appears in a reference gets a single key.
 
-            # Set cite_number from ref_id (the reference number in the PDF)
-            ref_id = paper.get("ref_id")
-            paper["cite_number"] = ref_id if ref_id else citation_counter - 1
+        Returns (papers_by_ref_id, entities) where entities is
+        {"citations": {key: citation}, "authors": [author], "venues": [venue]}.
+        """
+        citations = {}
+        venue_names = {}  # venue name -> venue key
+        citation_index = {}  # (id_type, value) -> citation key
 
-            # Build source field (formatted citation string)
-            authors_list = paper.get("authors", [])
-            if isinstance(authors_list, list) and authors_list:
-                if len(authors_list) > 2:
-                    authors_str = f"{authors_list[0]} et al."
-                else:
-                    authors_str = ", ".join(authors_list)
-            else:
-                authors_str = "Unknown"
-            title = paper.get("title", "Unknown title")
-            venue_name = paper.get("raw_venue", paper.get("venue", ""))
-            year = paper.get("year", "")
-            paper["source"] = f'{authors_str}. "{title}", {venue_name}, {year}.'
+        def venue_key(venue):
+            if not venue:
+                return None
+            venue = str(venue)
+            return venue_names.setdefault(venue, f"venue-{len(venue_names) + 1}")
 
-            entity_keys["citations"][citation_key] = paper
-            # citation_graph = [
-            #    x.get("citation_key", "") for x in paper.get("enriched_references", [])
-            # ]
+        def paper_ids(paper):
+            # Ordered by match priority.
+            ext = paper.get("external_ids") or {}
+            ids = [
+                ("doi", _norm_doi(paper.get("doi") or ext.get("DOI"))),
+                ("openalex", ext.get("OpenAlex")),
+                ("s2", paper.get("semantic_scholar_id")),
+                ("title", _norm_name(paper.get("title"))),
+            ]
+            return [i for i in ids if i[1]]
 
-            venue = paper.get("venue")
-            if venue:
-                venue_str = venue if isinstance(venue, str) else str(venue)
-                if venue_str not in venue_key_map:
-                    v_key = f"venue-{venue_counter}"
-                    venue_counter += 1
-                    venue_key_map[venue_str] = v_key
-                    entity_keys["venues"][v_key] = venue_str
-                else:
-                    v_key = venue_key_map[venue_str]
-                paper["venue"] = v_key
+        def new_citation_key():
+            return f"citation-{len(citations) + 1}"
+
+        # Pass 1: hop-1 papers. Every bibliography entry gets its own key.
+        papers = {}
+        for i, paper in enumerate(enriched, 1):
+            key = new_citation_key()
+            citations[key] = paper
+            for pid in paper_ids(paper):
+                citation_index.setdefault(pid, key)
+
+            paper["source"] = _source_str(
+                [self.author_map[a]["name"] or "?" for a in paper.get("author", [])],
+                paper.get("title"),
+                paper.get("raw_venue") or paper.get("venue"),
+                paper.get("year"),
+            )
+            paper["citation_key"] = key
+            paper["cite_number"] = paper.get("ref_id") or i
+            paper["venue"] = venue_key(paper.get("venue"))
             paper["hop"] = 1
-            # paper["citation_graph"] = citation_graph
-            d[paper["ref_id"]] = paper
-        return d, entity_keys
+            papers[paper.get("ref_id") or key] = paper
+
+        # Pass 2: hop-2 references. Reuse a citation key when the reference is
+        # already known (as a hop-1 paper or an earlier hop-2 reference).
+        for paper in enriched:
+            # _merge_data returns {} for a hop-2 reference neither S2 nor OpenAlex had.
+            refs = [r for r in paper.get("enriched_references") or [] if r]
+            paper["enriched_references"] = refs
+            for ref in refs:
+                ref["venue"] = venue_key(ref.get("venue"))
+                ids = paper_ids(ref)
+                key = next(
+                    (citation_index[pid] for pid in ids if pid in citation_index), None
+                )
+                if key is None:
+                    key = new_citation_key()
+                    ref["hop"] = 2
+                    citations[key] = ref
+                for pid in ids:
+                    citation_index.setdefault(pid, key)
+                ref["citation_key"] = key
+
+        # The manuscript under review.
+        manuscript_authors = [
+            self._resolve_author(name=name, raw_name=name)
+            for name in manuscript["authors"]
+            if name and name.strip()
+        ]
+        citations["citation-0"] = {
+            "citation_key": "citation-0",
+            "cite_number": 0,
+            "author": manuscript_authors,
+            "venue": None,
+            "year": manuscript["year"],
+            "title": manuscript["title"],
+            "source": _source_str(
+                manuscript["authors"], manuscript["title"], None, manuscript["year"]
+            ),
+            "hop": 0,
+        }
+
+        author_citations = {}
+        for key, citation in citations.items():
+            for author_id in citation["author"]:
+                author_citations.setdefault(author_id, []).append(key)
+
+        authors = [
+            {
+                "id": author_id,
+                "raw_name": author["raw_name"] or author["name"],
+                "standardized_name": author["name"],
+                "orcid": author["orcid"],
+                "citation": author_citations.get(author_id, []),
+            }
+            for author_id, author in self.author_map.items()
+        ]
+        venues = [
+            {"id": key, "standardized_name": name, "type": _venue_type(name)}
+            for name, key in venue_names.items()
+        ]
+
+        return papers, {"citations": citations, "authors": authors, "venues": venues}
 
     def retry_api_call(self, func, *args):
         attempts = 0
@@ -902,7 +453,8 @@ Do not include any other text, explanations, or formatting."""
             # per host (request_delay), and cached answers need no wait.
         return None
 
-    def process_papers(self, parsed, ref_mentions):
+    # start here
+    def process_papers(self, parsed, ref_mentions, manuscript: PaperMetadata):
         print("DEBUG: Enriching data...")
         enriched = self.enrich_paper_data(parsed)
 
@@ -916,325 +468,10 @@ Do not include any other text, explanations, or formatting."""
             enriched_refs = self.process_second_hops(paper)
             paper["enriched_references"] = enriched_refs
 
-        # build dict of entity keys
         print("DEBUG: Assigning entity keys...")
-        enriched, entity_keys = self.assign_entity_keys(enriched)
-        # TODO: probably make this into one function
-        enriched, entity_keys = self.assign_entity_keys_with_refs(enriched, entity_keys)
-
-        return enriched, entity_keys
-
-    def get_openalex_work_details(self, work_ids):
-        """Fetch details for up to OPENALEX_CHUNK_SIZE OpenAlex works by ID."""
-        # One request: ?filter=ids.openalex:{id1}|{id2}|... (OpenAlex allows
-        # up to 100 OR'd values). per-page must cover them all; the default
-        # page size is 25, which silently dropped the rest of the chunk.
-        short_ids = [x.split("/")[-1] for x in work_ids]
-        params = {
-            "filter": "ids.openalex:" + "|".join(short_ids),
-            "per-page": len(short_ids),
-        }
-        try:
-            data = self._openalex_get(params)
-            if data is None:
-                return None
-            print(f"DEBUG: Received {len(data['results'])} OpenAlex works for {len(short_ids)} ids")
-            return data["results"]
-        except Exception as e:
-            print(f"DEBUG: Error fetching OpenAlex work details for {len(short_ids)} ids: {e}")
-            return None
-
-    def _merge_ref_authors(
-        self, s2_authors=None, openalex_authors=None, is_artificial_parent=False
-    ):
-        """Merge author lists, applying nameMap for artificial parent papers."""
-        if s2_authors is None and openalex_authors is None:
-            return []
-        merged_authors = []
-        authors = s2_authors if s2_authors is not None else openalex_authors
-        max_length = len(authors) if authors else 0
-        for i in range(max_length):
-            api_author = authors[i] if i < len(authors) else {}
-            name = api_author.get("name")
-            s2_id = api_author.get("authorId") if s2_authors else None
-            orcid = None
-            if api_author:
-                ext_ids = api_author.get("externalIds") or {}
-                orcid = ext_ids.get("ORCID")
-            if not orcid and openalex_authors and i < len(openalex_authors):
-                orcid = openalex_authors[i].get("orcid")
-            # Apply nameMap for artificial parent papers
-            mapped_name = (
-                self.fake_author_mapping.get(name, name)
-                if is_artificial_parent and name
-                else name
-            )
-            merged_authors.append(
-                {"name": mapped_name, "s2_id": s2_id, "orcid": orcid, "raw_name": name}
-            )
-        print("DEBUG: Merged authors:", merged_authors)
-        return merged_authors
-
-    # this can really be one function I think, but for now we'll do it the old way
-    def assign_entity_keys_with_refs(self, references_data, entity_keys):
-        """Assign unique keys, merging authors by raw_name and name for artificial parent papers."""
-        author_key_map = {}  # (name_lower, orcid) or (raw_name) -> {"author": dict, "key": str}
-        venue_key_map = {v: k for k, v in entity_keys["venues"].items()}
-
-        doi_map = {}
-        openalex_map = {}
-        s2_map = {}
-        title_map = {}
-
-        existing_citation_ids = [
-            int(k.split("-")[1])
-            for k in entity_keys["citations"].keys()
-            if k.startswith("citation-")
-        ]
-        citation_counter = (
-            max(existing_citation_ids) + 1 if existing_citation_ids else 1
-        )
-        author_counter = (
-            max([int(k.split("-")[1]) for k in entity_keys["authors"].keys()] + [0]) + 1
-        )
-        venue_counter = (
-            max([int(k.split("-")[1]) for k in entity_keys["venues"].keys()] + [0]) + 1
-        )
-
-        # Populate existing author and citation maps
-        for a_key, author in entity_keys["authors"].items():
-            name_lower = author.get("name", "").lower().strip()
-            orcid = author.get("orcid")
-            raw_name = author.get("raw_name")
-            if name_lower and orcid:
-                author_key_map[(name_lower, orcid)] = {"author": author, "key": a_key}
-            elif raw_name:
-                author_key_map[("raw_name", raw_name)] = {
-                    "author": author,
-                    "key": a_key,
-                }
-
-        for citation_key, citation_data in entity_keys["citations"].items():
-            ext_ids = citation_data.get("external_ids", {})
-            doi = ext_ids.get("DOI")
-            openalex_id = ext_ids.get("OpenAlex")
-            s2_id = citation_data.get("semantic_scholar_id")
-            title_lower = (
-                citation_data.get("title", "").lower().strip()
-                if citation_data.get("title") is not None
-                else ""
-            )
-            if doi:
-                doi_map[doi] = citation_key
-            if openalex_id:
-                openalex_map[openalex_id] = citation_key
-            if s2_id:
-                s2_map[s2_id] = citation_key
-            if title_lower:
-                title_map[title_lower] = citation_key
-
-        for paper_id, data in references_data.items():
-            is_artificial_parent = "artificial paper" in data["title"].lower()
-            enriched_refs = data.get("enriched_references", None)
-            if enriched_refs is None:
-                continue
-            # _merge_ref_data returns {} when neither Semantic Scholar nor
-            # OpenAlex had the paper; those carry no data to key or graph.
-            enriched_refs = [ref for ref in enriched_refs if ref]
-            data["enriched_references"] = enriched_refs
-            for ref in enriched_refs:
-                new_authors = []
-                for author in ref.get("authors", []):
-                    name = author.get("name", "").strip()
-                    raw_name = author.get("raw_name")
-                    orcid = author.get("orcid")
-                    s2_id = author.get("s2_id")
-
-                    # Apply nameMap for artificial parent papers
-                    if is_artificial_parent and raw_name:
-                        name = self.fake_author_mapping.get(raw_name, raw_name)
-
-                    # Check for existing author by (name, orcid) or raw_name
-                    author_key = None
-                    name_lower = name.lower() if name else ""
-                    if name_lower and orcid and (name_lower, orcid) in author_key_map:
-                        author_key = author_key_map[(name_lower, orcid)]["key"]
-                        existing = author_key_map[(name_lower, orcid)]["author"]
-                        existing["raw_name"] = raw_name or existing["raw_name"]
-                        existing["s2_id"] = s2_id or existing["s2_id"]
-                    elif raw_name and ("raw_name", raw_name) in author_key_map:
-                        author_key = author_key_map[("raw_name", raw_name)]["key"]
-                        existing = author_key_map[("raw_name", raw_name)]["author"]
-                        existing["name"] = name or existing["name"]
-                        existing["s2_id"] = s2_id or existing["s2_id"]
-                        existing["orcid"] = orcid or existing["orcid"]
-                        if name_lower and orcid:
-                            author_key_map[(name_lower, orcid)] = {
-                                "author": existing,
-                                "key": author_key,
-                            }
-                    elif name_lower and name_lower in [
-                        k[0] for k in author_key_map.keys() if k[0] != "raw_name"
-                    ]:
-                        for (k_type, k_value), v in author_key_map.items():
-                            if (
-                                k_type != "raw_name"
-                                and k_value == name_lower
-                                and not v["author"].get("orcid")
-                            ):
-                                author_key = v["key"]
-                                existing = v["author"]
-                                existing["raw_name"] = raw_name or existing["raw_name"]
-                                existing["s2_id"] = s2_id or existing["s2_id"]
-                                existing["orcid"] = orcid or existing["orcid"]
-                                if orcid:
-                                    author_key_map[(name_lower, orcid)] = {
-                                        "author": existing,
-                                        "key": author_key,
-                                    }
-                                break
-
-                    if not author_key:
-                        author_key = f"author-{author_counter}"
-                        author["name"] = name
-                        author["key"] = author_key
-                        if name_lower and orcid:
-                            author_key_map[(name_lower, orcid)] = {
-                                "author": author,
-                                "key": author_key,
-                            }
-                        if raw_name:
-                            author_key_map[("raw_name", raw_name)] = {
-                                "author": author,
-                                "key": author_key,
-                            }
-                        entity_keys["authors"][author_key] = author
-                        author_counter += 1
-
-                    new_authors.append(author_key)
-                ref["authors"] = new_authors
-
-                venue = ref.get("venue")
-                if venue:
-                    venue_str = str(venue)
-                    if venue_str in venue_key_map:
-                        v_key = venue_key_map[venue_str]
-                    else:
-                        v_key = f"venue-{venue_counter}"
-                        venue_key_map[venue_str] = v_key
-                        entity_keys["venues"][v_key] = venue_str
-                        venue_counter += 1
-                    ref["venue"] = v_key
-
-                ext_ids = ref.get("external_ids") or {}
-                doi = ext_ids.get("DOI")
-                openalex_id = ext_ids.get("OpenAlex")
-                s2_id = ref.get("semantic_scholar_id")
-                title_lower = (
-                    ref.get("title", "").lower().strip()
-                    if ref.get("title") is not None
-                    else ""
-                )
-
-                existing_key = None
-                if doi and doi in doi_map:
-                    existing_key = doi_map[doi]
-                elif openalex_id and openalex_id in openalex_map:
-                    existing_key = openalex_map[openalex_id]
-                elif s2_id and s2_id in s2_map:
-                    existing_key = s2_map[s2_id]
-                elif title_lower and title_lower in title_map:
-                    existing_key = title_map[title_lower]
-
-                if existing_key:
-                    citation_key = existing_key
-                    print(
-                        f"DEBUG: Reusing existing citation key {citation_key} for {ref.get('title')}"
-                    )
-                else:
-                    citation_key = f"citation-{citation_counter}"
-                    citation_counter += 1
-                    entity_keys["citations"][citation_key] = {
-                        "title": ref.get("title", ""),
-                        "author": ref["authors"],
-                        "venue": ref.get("venue"),
-                        "year": ref.get("year"),
-                        "citation_count": ref.get("citation_count", 0),
-                        "fields_of_study": ref.get("fields_of_study", []),
-                        "external_ids": ref.get("external_ids", {}),
-                        "semantic_scholar_id": ref.get("semantic_scholar_id"),
-                        "arxiv_id": ref.get("arxiv_id"),
-                        "doi": ref.get("doi"),
-                        "hop": 2,
-                    }
-                    if doi:
-                        doi_map[doi] = citation_key
-                    if openalex_id:
-                        openalex_map[openalex_id] = citation_key
-                    if s2_id:
-                        s2_map[s2_id] = citation_key
-                    if title_lower:
-                        title_map[title_lower] = citation_key
-
-                ref["citation_key"] = citation_key
-
-        return references_data, entity_keys
-
-    # same here, this likely can be the logic for merge_data
-    def _merge_ref_data(self, s2=None, openalex=None, is_artificial_parent=False):
-        """Merge Semantic Scholar or OpenAlex data, applying nameMap for artificial parent papers."""
-        if s2:
-            merged = {
-                "title": s2.get("title"),
-                "authors": self._merge_ref_authors(
-                    s2_authors=s2.get("authors", []),
-                    is_artificial_parent=is_artificial_parent,
-                ),
-                "year": s2.get("year"),
-                "venue": s2.get("venue"),
-                "citation_count": s2.get("citationCount", 0),
-                "fields_of_study": s2.get("fieldsOfStudy", []),
-                "external_ids": s2.get("externalIds", {}),
-                "semantic_scholar_id": s2.get("paperId"),
-                "arxiv_id": None,
-                "doi": s2.get("externalIds", {}).get("DOI"),
-            }
-        elif openalex:
-            merged = {
-                "title": openalex.get("title"),
-                "authors": self._merge_ref_authors(
-                    openalex_authors=[
-                        {
-                            "name": a["author"]["display_name"],
-                            "externalIds": {"ORCID": a["author"]["orcid"]},
-                        }
-                        for a in openalex.get("authorships", [])
-                    ],
-                    is_artificial_parent=is_artificial_parent,
-                ),
-                "year": openalex.get("publication_year"),
-                "venue": openalex.get("host_venue", {}).get("display_name"),
-                "citation_count": openalex.get("cited_by_count", 0),
-                "fields_of_study": [
-                    c["display_name"] for c in openalex.get("concepts", [])
-                ],
-                "external_ids": {
-                    "DOI": openalex.get("doi"),
-                    "OpenAlex": openalex.get("id"),
-                },
-                "semantic_scholar_id": None,
-                "arxiv_id": None,
-                "doi": openalex.get("doi"),
-            }
-        else:
-            merged = {}
-        print("DEBUG: _merge_data output:", merged)
-        return merged
+        return self.assign_entity_keys(enriched, manuscript)
 
     def process_second_hops(self, paper):
-        if paper["is_artificial"]:
-            return []
-
         refs = paper.get("references", None)
         ref_source = paper.get("ref_source", None)
         pdf_url = paper.get("pdf_url", None)
@@ -1255,30 +492,26 @@ Do not include any other text, explanations, or formatting."""
         refs = [x for x in refs if x is not None]
         if ref_source == "openalex":
             chunks = [
-                refs[i : i + OPENALEX_CHUNK_SIZE]
-                for i in range(0, len(refs), OPENALEX_CHUNK_SIZE)
+                refs[i : i + openalex.CHUNK_SIZE]
+                for i in range(0, len(refs), openalex.CHUNK_SIZE)
             ]
             for chunk in chunks:
-                details = self.retry_api_call(self.get_openalex_work_details, chunk)
+                details = self.retry_api_call(self.openalex.get_works, chunk)
                 if details:
                     for d in details:
-                        merged = self._merge_ref_data(
-                            openalex=d,
-                            is_artificial_parent="artificial paper" in title.lower(),
-                        )
+                        merged = self._merge_data(openalex=d, hop=2)
                         enriched_refs.append(merged)
                 else:
-                    print(f"DEBUG: OpenAlex failed for {len(chunk)} references of {title!r}, skipping them.")
+                    print(
+                        f"DEBUG: OpenAlex failed for {len(chunk)} references of {title!r}, skipping them."
+                    )
 
         if ref_source == "s2":
             # TODO: retry_api_call needs to be patched for when it 404s
-            details = self.retry_api_call(self.get_s2_multi_paper_details, refs)
+            details = self.retry_api_call(self.s2.get_references, refs)
             if details:
                 for d in details:
-                    merged = self._merge_ref_data(
-                        s2=d,
-                        is_artificial_parent="artificial paper" in title.lower(),
-                    )
+                    merged = self._merge_data(s2=d, hop=2)
                     enriched_refs.append(merged)
             else:
                 print(f"DEBUG: Semantic Scholar failed for {refs}, skipping reference.")

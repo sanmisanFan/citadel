@@ -60,8 +60,12 @@ def test_request_caches_success_and_ignores_headers(monkeypatch):
     monkeypatch.setattr(cache.requests, "request", http)
     pdf = {"input": ("paper.pdf", b"%PDF-1.4 ...", "application/pdf")}
 
-    r1 = cache.request("t", "POST", "http://x/api", files=pdf, headers={"x-api-key": "a"})
-    r2 = cache.request("t", "POST", "http://x/api", files=pdf, headers={"x-api-key": "b"})
+    r1 = cache.request(
+        "t", "POST", "http://x/api", files=pdf, headers={"x-api-key": "a"}
+    )
+    r2 = cache.request(
+        "t", "POST", "http://x/api", files=pdf, headers={"x-api-key": "b"}
+    )
     assert r1.json() == r2.json() == {"ok": True}
     assert len(http.calls) == 1
 
@@ -87,7 +91,9 @@ def test_request_does_not_cache_failures_or_uncached_namespace(monkeypatch):
 
 def test_llm_chat_caches_replies_but_not_empty_ones(monkeypatch):
     monkeypatch.setattr(
-        llm, "_model_info_cache", {"m": {"supported": {"max_tokens"}, "reasoning": False}}
+        llm,
+        "_model_info_cache",
+        {"m": {"supported": {"max_tokens"}, "reasoning": False}},
     )
     replies = iter(["", "Score: 7", "unused"])
     calls = []
@@ -97,7 +103,9 @@ def test_llm_chat_caches_replies_but_not_empty_ones(monkeypatch):
         msg = SimpleNamespace(content=next(replies))
         return SimpleNamespace(choices=[SimpleNamespace(message=msg)])
 
-    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+    )
     msgs = [{"role": "user", "content": "rate this"}]
 
     assert llm.chat(client, model="m", messages=msgs, temperature=0.2) == ""
@@ -111,7 +119,7 @@ def test_llm_chat_caches_replies_but_not_empty_ones(monkeypatch):
 
 
 def test_s2_batch_caches_per_paper_across_batches(monkeypatch):
-    from CITation.data.raw_ref_to_json import PaperProcessor
+    from CITation.data.semantic_scholar import SemanticScholarClient
 
     monkeypatch.setenv("S2_API_KEY", "test")
     http = FakeHTTP(
@@ -121,10 +129,10 @@ def test_s2_batch_caches_per_paper_across_batches(monkeypatch):
         ]
     )
     monkeypatch.setattr(cache.requests, "request", http)
-    proc = PaperProcessor(request_delay=0)
+    s2 = SemanticScholarClient(request_delay=0)
 
-    assert proc._s2_batch(["a", "b"], "title") == [{"paperId": "a"}, {"paperId": "b"}]
-    result = proc._s2_batch(["b", "missing", "c"], "title")
+    assert s2.get_papers(["a", "b"], "title") == [{"paperId": "a"}, {"paperId": "b"}]
+    result = s2.get_papers(["b", "missing", "c"], "title")
     assert result == [{"paperId": "b"}, None, {"paperId": "c"}]
     assert [json.loads(c["data"])["ids"] for c in http.calls] == [
         ["a", "b"],
@@ -132,9 +140,9 @@ def test_s2_batch_caches_per_paper_across_batches(monkeypatch):
     ]
 
     # Not-found papers are cached too; different fields are a separate entry.
-    proc._s2_batch(["missing"], "title")
+    s2.get_papers(["missing"], "title")
     assert len(http.calls) == 2
-    proc._s2_batch(["a"], "title,year")
+    s2.get_papers(["a"], "title,year")
     assert len(http.calls) == 3
 
 
@@ -142,8 +150,20 @@ def test_secret_params_are_sent_but_not_part_of_the_key(monkeypatch):
     http = FakeHTTP()
     monkeypatch.setattr(cache.requests, "request", http)
 
-    cache.request("ns", "GET", "https://x.test/a", params={"q": 1}, secret_params={"api_key": "k1"})
-    cache.request("ns", "GET", "https://x.test/a", params={"q": 1}, secret_params={"api_key": "k2"})
+    cache.request(
+        "ns",
+        "GET",
+        "https://x.test/a",
+        params={"q": 1},
+        secret_params={"api_key": "k1"},
+    )
+    cache.request(
+        "ns",
+        "GET",
+        "https://x.test/a",
+        params={"q": 1},
+        secret_params={"api_key": "k2"},
+    )
 
     assert len(http.calls) == 1
     assert http.calls[0]["params"] == {"q": 1, "api_key": "k1"}
@@ -165,13 +185,13 @@ def test_openalex_429_skips_openalex_for_rest_of_run(monkeypatch):
     http = FakeHTTP(status=429, body_fn=lambda **kw: {"error": "Insufficient budget"})
     proc = _openalex_processor(monkeypatch, http)
 
-    assert proc.retry_api_call(proc.get_openalex_work_details, ["W1", "W2"]) is None
-    assert proc.get_paper_details_openalex("Some title") is None
+    assert proc.retry_api_call(proc.openalex.get_works, ["W1", "W2"]) is None
+    assert proc.openalex.search_title("Some title") is None
     assert len(http.calls) == 1  # no retries, no further OpenAlex calls
 
     # A new run (new processor) tries again.
     proc2 = _openalex_processor(monkeypatch, http)
-    proc2.get_paper_details_openalex("Some title")
+    proc2.openalex.search_title("Some title")
     assert len(http.calls) == 2
 
 
@@ -179,27 +199,37 @@ def test_openalex_api_key_is_sent(monkeypatch):
     http = FakeHTTP(body_fn=lambda **kw: {"results": []})
     proc = _openalex_processor(monkeypatch, http, key="secret")
 
-    proc.get_paper_details_openalex("Some title")
+    proc.openalex.search_title("Some title")
     assert http.calls[0]["params"]["api_key"] == "secret"
 
 
 def test_openalex_second_hop_chunks_do_not_overlap(monkeypatch):
-    from CITation.data import raw_ref_to_json as r2j
+    from CITation.data import openalex
 
     def body(params, **kw):
         ids = params["filter"].removeprefix("ids.openalex:").split("|")
-        return {"results": [{"id": f"https://openalex.org/{i}", "title": i} for i in ids]}
+        return {
+            "results": [{"id": f"https://openalex.org/{i}", "title": i} for i in ids]
+        }
 
     http = FakeHTTP(body_fn=body)
     proc = _openalex_processor(monkeypatch, http)
-    monkeypatch.setattr(r2j, "OPENALEX_CHUNK_SIZE", 3)
+    monkeypatch.setattr(openalex, "CHUNK_SIZE", 3)
     refs = [f"https://openalex.org/W{i}" for i in range(7)]
 
     out = proc.process_second_hops(
-        {"is_artificial": False, "references": refs, "ref_source": "openalex", "title": "P"}
+        {
+            "is_artificial": False,
+            "references": refs,
+            "ref_source": "openalex",
+            "title": "P",
+        }
     )
 
-    sent = [c["params"]["filter"].removeprefix("ids.openalex:").split("|") for c in http.calls]
+    sent = [
+        c["params"]["filter"].removeprefix("ids.openalex:").split("|")
+        for c in http.calls
+    ]
     assert sent == [["W0", "W1", "W2"], ["W3", "W4", "W5"], ["W6"]]
     assert [c["params"]["per-page"] for c in http.calls] == [3, 3, 1]
     assert [r["title"] for r in out] == [f"W{i}" for i in range(7)]
