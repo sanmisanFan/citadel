@@ -1,4 +1,4 @@
-import re
+from .issues import make_issue, short_title
 
 
 # Lowercase tokens that look like sentence terminators but aren't. The
@@ -171,41 +171,6 @@ def build_anchors_from_mention(mention: dict) -> list[dict]:
 
 
 def mark_cited_issues(citations, anomalous_data):
-    """Tag each citation with its anomalies and the locations of its markers.
-
-    Sets, in place, on every citation:
-      - ``id``: its citation key.
-      - ``has_issue``: whether any anomaly in ``anomalous_data`` names it.
-      - ``cite_positions``: one record per ``[N]`` marker for it in the body of
-        the manuscript (page, marker bbox, and the ids of its issues). The
-        frontend uses these to draw colored boxes around the marker glyphs
-        themselves, not around the surrounding sentence.
-    """
-    paper_to_issues: dict[str, list[str]] = {}
-    for issue in anomalous_data.get("identifiedIssue", []):
-        for paper_key in issue.get("paper", []):
-            paper_to_issues.setdefault(paper_key, []).append(issue["id"])
-
-    for citation_key, citation in citations.items():
-        issues = paper_to_issues.get(citation_key, [])
-        citation["id"] = citation_key
-        citation["has_issue"] = bool(issues)
-        citation["cite_positions"] = [
-            {
-                "page": occ.get("page"),
-                "bbox": occ.get("marker_bbox"),
-                "page_width": occ.get("page_width"),
-                "page_height": occ.get("page_height"),
-                "ref_label": occ.get("ref_label"),
-                "has_issue": bool(issues),
-                "issues": list(issues),
-            }
-            for mention in citation.get("reference_mentions", []) or []
-            for occ in mention.get("occurrences", []) or []
-        ]
-
-
-def mark_cited_issues(citations, anomalous_data):
     """Set ``id`` (its citation key) and ``has_issue`` (whether any anomaly in
     ``anomalous_data`` names it) on every citation, in place.
 
@@ -224,15 +189,10 @@ def mark_cited_issues(citations, anomalous_data):
 
 
 def generate_anomalous_json(enriched_papers):
-    """
-    Reads an enriched papers JSON file, extracts citations with low relevancy scores (1, 2, or 3 but not 0),
-    cleans the explanation text by removing 'score: X' and 'Explanation:', and returns the anomalous data.
+    """One "low relevancy" issue per mention scored 1-3 (0 means a bare
+    reference list entry, not a weak citation).
 
-    Parameters:
-        input_file (str): Path to the enriched papers JSON file.
-
-    Returns:
-        dict: A dictionary with all identified anomalous citation issues.
+    Returns {"identifiedIssue": [issue]}.
     """
 
     anomalous_issues = []
@@ -246,43 +206,21 @@ def generate_anomalous_json(enriched_papers):
 
             # Identify low relevancy citations (score 1, 2, or 3, but not 0)
             if relevance_score is not None and 0 < relevance_score <= 3:
-                raw_explanation = mention.get("assessment", "No explanation provided.")
-
-                # (1) Remove "score: X" text (case-insensitive)
-                no_score = re.sub(r"(?i)\bscore:\s*\d+", "", raw_explanation).strip()
-
-                # (2) Remove leading "Explanation:" (case-insensitive)
-                cleaned_explanation = re.sub(
-                    r"(?i)^Explanation:\s*", "", no_score
-                ).strip()
-
-                # Fallback if explanation is empty after cleaning
                 final_explanation = (
-                    cleaned_explanation
-                    if cleaned_explanation
-                    else "No explanation provided."
+                    mention.get("assessment") or ""
+                ).strip() or "No explanation provided."
+
+                anomalous_issues.append(
+                    make_issue(
+                        f"issue-{issue_id}",
+                        "lowRelevancy",
+                        "Low Relevancy",
+                        final_explanation,
+                        options={"citationRing": False, "selfCitation": False},
+                        paper=[citation_key],
+                        anchors=build_anchors_from_mention(mention),
+                    )
                 )
-
-                anchors = build_anchors_from_mention(mention)
-                # Primary page for the card display is the first anchor's
-                # page; the frontend uses individual anchors to scroll.
-                page_num = anchors[0]["page"] if anchors else mention.get("page", 1)
-
-                issue = {
-                    "id": f"issue-{issue_id}",
-                    "name": "citation",
-                    "displayName": "Citation Anomaly",
-                    "category": {
-                        "name": "lowRelevancy",
-                        "displayName": "Low Relevancy",
-                        "options": {"citationRing": False, "selfCitation": False},
-                    },
-                    "paper": [citation_key],
-                    "page": page_num,
-                    "explanation": final_explanation,
-                    "anchors": anchors,
-                }
-                anomalous_issues.append(issue)
                 issue_id += 1
 
     anomalous_json = {"identifiedIssue": anomalous_issues}
@@ -366,8 +304,6 @@ def generate_scc_anomalies(hop1_sccs_data, citations, enriched_papers, existing_
     for edge in links_data:
         scc_edges[(edge["source"], edge["target"])] = edge.get("value", 1)
 
-    citation_to_authors = {c_id: c["author"] for c_id, c in citations.items()}
-
     # Track which citations already have anomalies
     already_flagged = existing_issue_ids
 
@@ -418,48 +354,36 @@ def generate_scc_anomalies(hop1_sccs_data, citations, enriched_papers, existing_
             if paper:
                 for mention in paper.get("reference_mentions", []) or []:
                     anchors.extend(build_anchors_from_mention(mention))
-            page_num = anchors[0]["page"] if anchors else 1
 
-            category_name = "selfCitation" if is_self_citation else "citationRing"
-            display_name = "Self Citation" if is_self_citation else "Citation Ring"
-
-            # Get citation details for better explanation
             cite_number = citation.get("cite_number", "?")
-            title = citation.get("title", "Unknown title")
-
-            # Build informative explanation
+            title = short_title(citation.get("title"))
             if is_self_citation:
-                num_overlapping = len(overlapping_author_ids)
                 explanation = (
                     f"[{cite_number}] Self-citation detected (hop-{hop} reference).\n"
-                    f"{num_overlapping} author(s) of this reference are also authors of the manuscript being reviewed.\n"
-                    f"Title: \"{title[:80]}{'...' if len(title) > 80 else ''}\""
+                    f"{len(overlapping_author_ids)} author(s) of this reference are also authors of the manuscript being reviewed.\n"
+                    f'Title: "{title}"'
                 )
             else:
                 explanation = (
                     f"[{cite_number}] Citation ring pattern detected (hop-{hop} reference).\n"
                     f"Authors of this paper show unusually high mutual citation rates with manuscript authors.\n"
-                    f"Title: \"{title[:80]}{'...' if len(title) > 80 else ''}\""
+                    f'Title: "{title}"'
                 )
 
-            issue = {
-                "id": f"issue-{issue_id}",
-                "name": "citation",
-                "displayName": "Citation Anomaly",
-                "category": {
-                    "name": category_name,
-                    "displayName": display_name,
-                    "options": {
+            anomalous_issues.append(
+                make_issue(
+                    f"issue-{issue_id}",
+                    "selfCitation" if is_self_citation else "citationRing",
+                    "Self Citation" if is_self_citation else "Citation Ring",
+                    explanation,
+                    options={
                         "citationRing": is_citation_ring,
                         "selfCitation": is_self_citation,
                     },
-                },
-                "paper": [citation_key],
-                "page": page_num,
-                "explanation": explanation,
-                "anchors": anchors,
-            }
-            anomalous_issues.append(issue)
+                    paper=[citation_key],
+                    anchors=anchors,
+                )
+            )
             issue_id += 1
 
     return anomalous_issues
@@ -482,33 +406,25 @@ def generate_unreferenced_anomalies(enriched_papers, next_issue_id):
         if mentions:
             continue
 
-        cite_number = paper.get("cite_number", "?")
-        title = paper.get("title", "Unknown title")
         explanation = (
-            f"[{cite_number}] Unreferenced bibliography entry.\n"
+            f"[{paper.get('cite_number', '?')}] Unreferenced bibliography entry.\n"
             f"This reference is listed in the bibliography but never cited in the body of the manuscript.\n"
-            f"Title: \"{title[:80]}{'...' if len(title) > 80 else ''}\""
+            f'Title: "{short_title(paper.get("title"))}"'
         )
-
-        issue = {
-            "id": f"issue-{issue_id}",
-            "name": "citation",
-            "displayName": "Citation Anomaly",
-            "category": {
-                "name": "unreferenced",
-                "displayName": "Unreferenced",
-                "options": {
+        anomalous_issues.append(
+            make_issue(
+                f"issue-{issue_id}",
+                "unreferenced",
+                "Unreferenced",
+                explanation,
+                options={
                     "citationRing": False,
                     "selfCitation": False,
                     "unreferenced": True,
                 },
-            },
-            "paper": [citation_key],
-            "page": None,
-            "explanation": explanation,
-            "anchors": [],
-        }
-        anomalous_issues.append(issue)
+                paper=[citation_key],
+            )
+        )
         issue_id += 1
 
     return anomalous_issues

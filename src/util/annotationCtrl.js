@@ -5,13 +5,60 @@ import { pdfBboxToLayerRect } from "./anomalyAnchor";
 const BBOX_HEIGHT_OFFSET = 0.003;
 
 /**
- * Draw a colored box around every [N] citation marker that has an issue.
+ * Collect the [N] citation markers to box, from the anomalies' anchors.
  *
- * Each citation now carries ``cite_positions`` — one record per [N]
- * occurrence in the manuscript body — populated server-side from the
- * GROBID TEI coords. Each record has ``page``, raw-PDF-coord ``bbox``,
- * ``page_width`` / ``page_height`` for normalization, ``ref_label``, and
- * ``issues`` (the anomaly IDs attached to this marker).
+ * An anchor with a ``marker_bbox`` points at one [N] marker (GROBID coords).
+ * Anchors of different issues that point at the same marker are merged, so
+ * each marker carries exactly the issues that point at it. A marker in a
+ * paragraph that no issue is about is not boxed, even if its citation has
+ * issues elsewhere.
+ *
+ * Only issues about a citation in ``citation`` are used; their ``paper`` field
+ * names it. Other anomalies (e.g. statistical ones) have no paper and are
+ * skipped.
+ *
+ * Returns ``[{ citeObj, page, bbox, page_width, page_height, ref_label,
+ * issues: [issue id], has_issue }]``.
+ */
+const collectMarkers = (citation, anomalous) => {
+  const citationById = new Map(citation.map((c) => [c.id, c]));
+  const markers = new Map();
+
+  anomalous.forEach((issue) => {
+    (issue.anchors || []).forEach((anchor) => {
+      const bbox = anchor.marker_bbox;
+      if (!bbox || bbox.x == null) return;
+
+      (issue.paper || []).forEach((paperId) => {
+        const citeObj = citationById.get(paperId);
+        if (!citeObj) return;
+
+        const key = [paperId, anchor.page, bbox.x, bbox.y, bbox.width, bbox.height].join("|");
+        let marker = markers.get(key);
+        if (!marker) {
+          marker = {
+            citeObj,
+            page: anchor.page,
+            bbox,
+            page_width: anchor.page_width,
+            page_height: anchor.page_height,
+            ref_label: anchor.ref_label,
+            issues: [],
+            has_issue: true,
+          };
+          markers.set(key, marker);
+        }
+        if (!marker.issues.includes(issue.id)) marker.issues.push(issue.id);
+      });
+    });
+  });
+
+  return [...markers.values()];
+};
+
+/**
+ * Draw a colored box around every [N] citation marker that an issue points
+ * at (see ``collectMarkers``).
  */
 export const citationHighlight = (
   viewerRef,
@@ -24,6 +71,8 @@ export const citationHighlight = (
   if (!viewerRef.current) return;
 
   const viewer = viewerRef.current;
+  const markers = collectMarkers(citation, anomalous);
+
   const pageElements = viewer.querySelectorAll(".react-pdf__Page");
   pageElements.forEach((pageElement) => {
     const textContentLayer = pageElement.querySelector(".react-pdf__Page__textContent");
@@ -36,58 +85,47 @@ export const citationHighlight = (
 
     const pageNumber = Number(pageElement.dataset.pageNumber);
 
-    citation.forEach((citationObj) => {
-      const positions = citationObj.cite_positions;
-      if (!Array.isArray(positions) || positions.length === 0) return;
+    markers
+      .filter((marker) => marker.page === pageNumber)
+      .forEach((marker, markerIndex) => {
+        const { citeObj, ...cite } = marker;
+        const rect = pdfBboxToLayerRect(
+          cite.bbox,
+          pageElement,
+          cite.page_width,
+          cite.page_height
+        );
+        if (!rect) return;
 
-      positions
-        .filter((p) => p.page === pageNumber && p.bbox && p.bbox.x != null)
-        .forEach((cite, citeIndex) => {
-          const rect = pdfBboxToLayerRect(
-            cite.bbox,
-            pageElement,
-            cite.page_width,
-            cite.page_height
-          );
-          if (!rect) return;
+        // Pad height slightly so the box sits comfortably around the
+        // marker glyphs without clipping descenders.
+        const paddedHeight = rect.height * (1 + BBOX_HEIGHT_OFFSET);
 
-          // Pad height slightly so the box sits comfortably around the
-          // marker glyphs without clipping descenders.
-          const paddedHeight = rect.height * (1 + BBOX_HEIGHT_OFFSET);
+        const issue = anomalous.find((a) => a.id === cite.issues[0]) || null;
 
-          const hasIssue = Array.isArray(cite.issues) && cite.issues.length > 0;
-          const primaryIssueId = hasIssue ? cite.issues[0] : null;
-          const issue = primaryIssueId
-            ? anomalous.find((a) => a.id === primaryIssueId) || null
-            : null;
-          // Pass the full set of issue IDs for this marker so HighlightBbox
-          // can tell when the *active* anomaly matches any of them.
-          const citeForBox = { ...cite, has_issue: hasIssue };
+        const container = document.createElement("div");
+        container.className = "citation-highlighter-container";
+        container.style.position = "absolute";
+        container.style.left = `${rect.x}px`;
+        container.style.top = `${rect.y}px`;
+        container.style.width = `${rect.width}px`;
+        container.style.height = `${paddedHeight}px`;
 
-          const container = document.createElement("div");
-          container.className = "citation-highlighter-container";
-          container.style.position = "absolute";
-          container.style.left = `${rect.x}px`;
-          container.style.top = `${rect.y}px`;
-          container.style.width = `${rect.width}px`;
-          container.style.height = `${paddedHeight}px`;
-
-          const root = createRoot(container);
-          root.render(
-            <HighlightBbox
-              boxid={citationObj.id + "_" + citeIndex}
-              issue={issue}
-              cite={citeForBox}
-              citeObj={citationObj}
-              anomalousColorScheme={anomalousColorScheme}
-              activeHighlight={activeHighlight}
-              onClick={(highlightId) =>
-                highlightId !== undefined && setActiveHighlight(highlightId)
-              }
-            />
-          );
-          textContentLayer.appendChild(container);
-        });
-    });
+        const root = createRoot(container);
+        root.render(
+          <HighlightBbox
+            boxid={`${citeObj.id}_${pageNumber}_${markerIndex}`}
+            issue={issue}
+            cite={cite}
+            citeObj={citeObj}
+            anomalousColorScheme={anomalousColorScheme}
+            activeHighlight={activeHighlight}
+            onClick={(highlightId) =>
+              highlightId !== undefined && setActiveHighlight(highlightId)
+            }
+          />
+        );
+        textContentLayer.appendChild(container);
+      });
   });
 };

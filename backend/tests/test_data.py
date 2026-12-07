@@ -77,3 +77,43 @@ def test_author_graph():
 
     ag = build_author_graph(citations)
     print(ag)
+
+
+def test_hop2_reference_reuses_known_paper_and_its_venue(monkeypatch):
+    monkeypatch.setenv("S2_API_KEY", "test")
+    pp = PaperProcessor()
+    a = pp._resolve_author(name="Ann Lee")
+    enriched = [
+        {
+            "title": "P1",
+            "author": [a],
+            "venue": "Journal One",
+            "ref_id": 1,
+            "doi": "10.1/p1",
+            "enriched_references": [
+                # Same paper as P1 (DOI differs only in case), venue spelled differently.
+                {
+                    "title": "P1",
+                    "doi": "https://doi.org/10.1/P1",
+                    "author": [a],
+                    "venue": "J. One",
+                },
+                {"title": "New", "author": [a], "venue": "Journal Two"},
+            ],
+        }
+    ]
+
+    _, entities = pp.assign_entity_keys(
+        enriched, {"title": "M", "authors": ["Ann Lee"], "year": "2026"}
+    )
+
+    refs = enriched[0]["enriched_references"]
+    assert [r["citation_key"] for r in refs] == ["citation-1", "citation-2"]
+    assert [r["venue"] for r in refs] == ["venue-1", "venue-2"]
+    assert [v["standardized_name"] for v in entities["venues"]] == [
+        "Journal One",
+        "Journal Two",
+    ]
+    assert entities["authors"] == [
+        {"id": a, "raw_name": "Ann Lee", "standardized_name": "Ann Lee", "orcid": None}
+    ]

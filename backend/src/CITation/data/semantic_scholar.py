@@ -10,6 +10,7 @@ import os
 import requests
 
 from .. import cache
+from .normalize import normalize_doi
 
 URL = "https://api.semanticscholar.org/graph/v1"
 
@@ -171,8 +172,9 @@ class SemanticScholarClient:
         """
         id_to_ref = {}  # S2 identifier -> ref_id
         for paper in parsed_data:
-            if paper.get("doi"):
-                id_to_ref[f"DOI:{paper['doi']}"] = paper.get("ref_id")
+            doi = normalize_doi(paper.get("doi"))
+            if doi:
+                id_to_ref[f"DOI:{doi}"] = paper.get("ref_id")
             elif paper.get("arxiv_id"):
                 id_to_ref[f"ARXIV:{paper['arxiv_id']}"] = paper.get("ref_id")
 

@@ -46,7 +46,7 @@ def test_citation_relevance(
 
 def test_sus_authors():
     citations, authors, venues = load_entities()
-    sus_hop1_sccs = build_suspicious_authors_graph(authors, citations)
+    sus_hop1_sccs = build_suspicious_authors_graph(citations)
 
     print(sus_hop1_sccs)
 
@@ -55,7 +55,7 @@ def test_anomalies():
     with open(data_dir / "updated_enriched.json", "r") as f:
         enriched = json.load(f)
     citations, authors, venues = load_entities()
-    sus_hop1_sccs = build_suspicious_authors_graph(authors, citations)
+    sus_hop1_sccs = build_suspicious_authors_graph(citations)
     anomalies = find_anomalies(enriched, sus_hop1_sccs, citations)
     print(anomalies)
 
@@ -148,10 +148,20 @@ def test_assign_scores_preserves_occurrences_and_per_ref_page():
     }
     citation_assessments = {
         "21": [
-            {"excerpt": intro_text, "page": 1, "assessment": "Score: 1\nLow relevance."}
+            {
+                "excerpt": intro_text,
+                "page": 1,
+                "score": 1,
+                "assessment": "Low relevance.",
+            }
         ],
         "3": [
-            {"excerpt": intro_text, "page": 2, "assessment": "Score: 2\nWeak support."}
+            {
+                "excerpt": intro_text,
+                "page": 2,
+                "score": 2,
+                "assessment": "Weak support.",
+            }
         ],
     }
 
@@ -177,7 +187,7 @@ def test_generate_anomalous_json_uses_first_anchor_page():
                 {
                     "text": text,
                     "relevance_score": 2,
-                    "assessment": "Explanation: score: 2 Weak support.",
+                    "assessment": "Weak support.",
                     "occurrences": [
                         {
                             "char_offset": text.index("[8]"),

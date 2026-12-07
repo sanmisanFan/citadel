@@ -3,7 +3,7 @@ import networkx as nx
 from ..data.utils import get_citation_keys
 
 
-def build_suspicious_authors_graph(authors, citations):
+def build_suspicious_authors_graph(citations):
     """Find citation rings among authors that involve the manuscript or its references.
 
     Builds a weighted author -> author citation graph and flags strongly
@@ -45,13 +45,11 @@ def build_suspicious_authors_graph(authors, citations):
     ]
 
     # Keep only SCCs with at least one hop-0 or hop-1 author.
-    hop01_citation_ids = {
-        c_id for c_id, c in citations.items() if c.get("hop") in (0, 1)
-    }
     hop01_authors = {
-        author["id"]
-        for author in authors
-        if hop01_citation_ids.intersection(author.get("citation", []))
+        author_id
+        for c in citations.values()
+        if c.get("hop") in (0, 1)
+        for author_id in c["author"]
     }
 
     # Group ids number the suspicious SCCs, so a group id refers to the same

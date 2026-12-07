@@ -1,4 +1,5 @@
 from .datatypes import PaperMetadata
+from .normalize import normalize_doi, normalize_name, normalize_orcid
 from .gpt_abstract import fetch_abstract
 from .openalex import OpenAlexClient, work_abstract, work_authors, work_refs, work_venue
 from .semantic_scholar import SemanticScholarClient
@@ -14,27 +15,6 @@ import uuid
 
 # TODO: Use Pydantic to type and validate the metadata we're getting
 MetadataSource = Literal["S2", "OpenAlex"] | None
-
-
-def _norm_orcid(orcid):
-    """'https://orcid.org/0000-0002-1825-0097' and '0000-0002-1825-0097' -> same key."""
-    if not orcid:
-        return None
-    return orcid.strip().rstrip("/").rsplit("/", 1)[-1].upper() or None
-
-
-def _norm_name(name):
-    """Case/whitespace-insensitive key for name matching."""
-    return " ".join(name.split()).casefold() if name else None
-
-
-def _norm_doi(doi):
-    if not doi:
-        return None
-    doi = doi.strip().lower()
-    for prefix in ("https://doi.org/", "http://doi.org/", "doi:"):
-        doi = doi.removeprefix(prefix)
-    return doi or None
 
 
 def _venue_type(name):
@@ -93,10 +73,10 @@ class PaperProcessor:
         """Return the entity key for an author, merging into an existing entry when
         ORCID, S2 id, or (normalized) name matches. Used for both hops, so an
         author seen as a hop-1 and hop-2 author gets a single key."""
-        orcid = _norm_orcid(orcid)
+        orcid = normalize_orcid(orcid)
         name = " ".join(name.split()) if name else None
         raw_name = " ".join(raw_name.split()) if raw_name else None
-        name_n, raw_n = _norm_name(name), _norm_name(raw_name)
+        name_n, raw_n = normalize_name(name), normalize_name(raw_name)
 
         key = (orcid and self.orcid_to_author.get(orcid)) or (
             s2_id and self.s2_to_author.get(s2_id)
@@ -137,7 +117,7 @@ class PaperProcessor:
             self.orcid_to_author.setdefault(author["orcid"], key)
         if author["s2_id"]:
             self.s2_to_author.setdefault(author["s2_id"], key)
-        for n in (name_n, _norm_name(author["name"])):
+        for n in (name_n, normalize_name(author["name"])):
             if n:
                 self.name_to_author.setdefault(n, key)
         if raw_n:
@@ -263,7 +243,7 @@ class PaperProcessor:
             or oa.get("display_name")
             or parsed.get("title")
         )
-        doi = _norm_doi(s2_ext.get("DOI") or oa.get("doi") or parsed.get("doi"))
+        doi = normalize_doi(s2_ext.get("DOI") or oa.get("doi") or parsed.get("doi"))
 
         external_ids = dict(s2_ext)
         if oa.get("id"):
@@ -350,10 +330,10 @@ class PaperProcessor:
             # Ordered by match priority.
             ext = paper.get("external_ids") or {}
             ids = [
-                ("doi", _norm_doi(paper.get("doi") or ext.get("DOI"))),
+                ("doi", normalize_doi(paper.get("doi") or ext.get("DOI"))),
                 ("openalex", ext.get("OpenAlex")),
                 ("s2", paper.get("semantic_scholar_id")),
-                ("title", _norm_name(paper.get("title"))),
+                ("title", normalize_name(paper.get("title"))),
             ]
             return [i for i in ids if i[1]]
 
@@ -387,7 +367,6 @@ class PaperProcessor:
             refs = [r for r in paper.get("enriched_references") or [] if r]
             paper["enriched_references"] = refs
             for ref in refs:
-                ref["venue"] = venue_key(ref.get("venue"))
                 ids = paper_ids(ref)
                 key = next(
                     (citation_index[pid] for pid in ids if pid in citation_index), None
@@ -395,7 +374,12 @@ class PaperProcessor:
                 if key is None:
                     key = new_citation_key()
                     ref["hop"] = 2
+                    ref["venue"] = venue_key(ref.get("venue"))
                     citations[key] = ref
+                else:
+                    # Known paper: use its venue, so venues only lists venues
+                    # some citation is in.
+                    ref["venue"] = citations[key]["venue"]
                 for pid in ids:
                     citation_index.setdefault(pid, key)
                 ref["citation_key"] = key
@@ -419,18 +403,12 @@ class PaperProcessor:
             "hop": 0,
         }
 
-        author_citations = {}
-        for key, citation in citations.items():
-            for author_id in citation["author"]:
-                author_citations.setdefault(author_id, []).append(key)
-
         authors = [
             {
                 "id": author_id,
                 "raw_name": author["raw_name"] or author["name"],
                 "standardized_name": author["name"],
                 "orcid": author["orcid"],
-                "citation": author_citations.get(author_id, []),
             }
             for author_id, author in self.author_map.items()
         ]

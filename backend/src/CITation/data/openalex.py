@@ -7,14 +7,11 @@ All requests go through the cache, which also spaces them out per host.
 import os
 
 from .. import cache
+from .normalize import normalize_doi
 
 URL = "https://api.openalex.org/works"
 CHUNK_SIZE = 100  # max OR'd ids per ids.openalex filter
 DOI_BATCH_SIZE = 50  # max OR'd DOIs per doi filter
-
-
-def _strip_doi_url(doi):
-    return doi.replace("https://doi.org/", "").replace("http://doi.org/", "")
 
 
 def work_venue(work):
@@ -112,9 +109,9 @@ class OpenAlexClient:
     def lookup_by_dois(self, parsed_data):
         """Look up parsed references by DOI. Returns {ref_id: work}."""
         doi_to_ref = {
-            _strip_doi_url(p["doi"]): p["ref_id"]
+            normalize_doi(p.get("doi")): p["ref_id"]
             for p in parsed_data
-            if p.get("doi") and p.get("ref_id")
+            if normalize_doi(p.get("doi")) and p.get("ref_id")
         }
         if not doi_to_ref:
             print("DEBUG: No DOIs found for OpenAlex batch lookup")
@@ -133,7 +130,7 @@ class OpenAlexClient:
                     break
                 for work in data.get("results", []):
                     # OpenAlex returns the DOI as a full URL.
-                    ref_id = doi_to_ref.get(_strip_doi_url(work.get("doi") or ""))
+                    ref_id = doi_to_ref.get(normalize_doi(work.get("doi")))
                     if ref_id:
                         results[ref_id] = work
                         print(

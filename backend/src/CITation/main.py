@@ -8,7 +8,7 @@ from fastapi import (
     UploadFile,
     Form,
 )
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from .data.utils import pdf_to_md_cascading, pdf_first_pages_text
@@ -234,7 +234,6 @@ async def process_pdf_ws(ws: WebSocket):
         cache.reset_stats()
 
         progress_q: asyncio.Queue = asyncio.Queue()
-        loop = asyncio.get_running_loop()
 
         def progress(msg_type: str, msg: str, data: dict | None = None):
             progress_q.put_nowait({"type": msg_type, "msg": msg, "data": data})
@@ -326,7 +325,7 @@ async def process_pdf_ws(ws: WebSocket):
 
         t0 = time()
         sus_hop1_sccs = await asyncio.to_thread(
-            build_suspicious_authors_graph, authors, citations
+            build_suspicious_authors_graph, citations
         )
 
         anomalous_data = await asyncio.to_thread(
@@ -357,7 +356,7 @@ async def process_pdf_ws(ws: WebSocket):
         print(f"DEBUG: Saved plain text to {plain_debug_path}")
 
         found_tests = find_all_tests(preprocessed_text)
-        print(f"DEBUG: Statistical tests found in plain text:")
+        print("DEBUG: Statistical tests found in plain text:")
         print(f"  F-tests: {found_tests['f_tests']}")
         print(f"  t-tests: {found_tests['t_tests']}")
         print(f"  chi-square: {found_tests['chi_square_tests']}")

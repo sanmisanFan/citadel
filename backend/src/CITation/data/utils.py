@@ -1,4 +1,3 @@
-from pathlib import Path
 from pymupdf4llm import to_markdown
 import fitz  # PyMuPDF
 

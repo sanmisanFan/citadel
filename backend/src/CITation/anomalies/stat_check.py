@@ -8,6 +8,8 @@ from math import isclose
 from scipy.stats import t as t_dist, f as f_dist, chi2 as chi2_dist
 import fitz  # pymupdf
 
+from .issues import make_issue
+
 
 def pdf_to_plain_text(pdf_bytes):
     """
@@ -327,7 +329,6 @@ def validate_statistics_in_text(text, tolerance=0.01):
 
     anomalies = []
     tests = find_all_tests(text)
-    issue_counter = 1
 
     # Validate F-tests
     for match in tests['f_tests']:
@@ -611,23 +612,19 @@ def generate_statistical_anomalies(pdf_bytes, start_issue_id=1, tolerance=0.01, 
                 else:
                     print(f"DEBUG stat_check: No GROBID bbox found for '{sentence}' on page {page_num}")
 
-                issue = {
-                    "id": f"issue-stat-{issue_id}",
-                    "name": "statistic",
-                    "displayName": "Statistical Anomaly",
-                    "category": {
-                        "name": "testFailure",
-                        "displayName": "Test Failure",
-                        "options": {},
-                    },
-                    "paper": [],
-                    "page": page_num,
-                    "explanation": (
+                issue = make_issue(
+                    f"issue-stat-{issue_id}",
+                    "testFailure",
+                    "Test Failure",
+                    (
                         f"{test_type_name} validation failed.\n"
                         f"Reported: {test_str}\n"
                         f"Issues: {'; '.join(errors)}"
                     ),
-                    "anchors": [
+                    name="statistic",
+                    display_name="Statistical Anomaly",
+                    page=page_num,
+                    anchors=[
                         {
                             "page": page_num,
                             "marker_bbox": bbox,
@@ -637,7 +634,7 @@ def generate_statistical_anomalies(pdf_bytes, start_issue_id=1, tolerance=0.01, 
                             "sentence": sentence,
                         }
                     ],
-                }
+                )
                 issues.append(issue)
                 issue_id += 1
 
