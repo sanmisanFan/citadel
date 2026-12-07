@@ -7,7 +7,8 @@ from CITation.anomalies import gpt_relevance
 from CITation.anomalies.gpt_relevance import (
     score_reference_mentions,
 )
-from CITation.anomalies.author_sus import build_suspicious_authors_graph
+from CITation.anomalies.author_sus import find_citation_rings
+from CITation.data.citation_graph_builder import author_citation_counts
 from CITation.anomalies.issues import IssueIds
 from CITation.anomalies.detect_anomalies import (
     build_anchors_from_mention,
@@ -38,17 +39,17 @@ def test_citation_relevance(sample_enriched, gpt_client):
 
 def test_sus_authors():
     citations, authors, venues = load_entities()
-    sus_hop1_sccs = build_suspicious_authors_graph(citations)
+    rings = find_citation_rings(author_citation_counts(citations), citations)
 
-    print(sus_hop1_sccs)
+    print(rings)
 
 
 def test_anomalies():
     with open(data_dir / "updated_enriched.json", "r") as f:
         enriched = json.load(f)
     citations, authors, venues = load_entities()
-    sus_hop1_sccs = build_suspicious_authors_graph(citations)
-    anomalies = find_anomalies(enriched, sus_hop1_sccs, citations)
+    rings = find_citation_rings(author_citation_counts(citations), citations)
+    anomalies = find_anomalies(enriched, rings, citations)
     print(anomalies)
 
 
@@ -331,10 +332,10 @@ def test_find_anomalies_issue_ids_are_unique_across_checks():
         "citation-2": {"hop": 1, "author": ["ring"]},
         "citation-3": {"hop": 1, "author": ["b"]},
     }
-    sccs = {"nodes": [{"id": "ring", "group": 1}], "links": []}
+    rings = {"ring": 1}
     issue_ids = IssueIds()
 
-    issues = find_anomalies(enriched, sccs, citations, issue_ids)["identifiedIssue"]
+    issues = find_anomalies(enriched, rings, citations, issue_ids)["identifiedIssue"]
     issues += generate_statistical_anomalies_stub(issue_ids)
 
     assert [(i["id"], i["category"]["name"]) for i in issues] == [
@@ -370,9 +371,9 @@ def test_ring_flags_match_for_new_and_existing_issues():
         "citation-1": {"hop": 1, "author": both},
         "citation-2": {"hop": 1, "author": both},
     }
-    sccs = {"nodes": [{"id": "me", "group": 1}, {"id": "other", "group": 1}]}
+    rings = {"me": 1, "other": 1}
 
-    issues = find_anomalies(enriched, sccs, citations)["identifiedIssue"]
+    issues = find_anomalies(enriched, rings, citations)["identifiedIssue"]
 
     assert [
         (i["paper"], i["category"]["name"], i["category"]["options"]) for i in issues

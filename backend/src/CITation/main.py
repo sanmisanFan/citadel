@@ -17,12 +17,12 @@ from .data.process_references import process_markdown_string, parse_references
 from .anomalies.gpt_relevance import (
     score_reference_mentions,
 )
-from .anomalies.author_sus import build_suspicious_authors_graph
+from .anomalies.author_sus import find_citation_rings
 from .anomalies.detect_anomalies import find_anomalies, mark_cited_issues
 from .anomalies.stat_check import generate_statistical_anomalies
 from .anomalies.issues import IssueIds
 
-from .data.citation_graph_builder import build_author_graph
+from .data.citation_graph_builder import author_citation_counts, build_author_graph
 from .data.grobid import (
     is_grobid_available,
     extract_references_with_grobid,
@@ -317,17 +317,18 @@ async def process_pdf_ws(ws: WebSocket):
         progress("info", "Building graphs...")
 
         t0 = time()
-        sus_hop1_sccs = await asyncio.to_thread(
-            build_suspicious_authors_graph, citations
+        edge_counts = await asyncio.to_thread(author_citation_counts, citations)
+        author_rings = await asyncio.to_thread(
+            find_citation_rings, edge_counts, citations
         )
 
         # One id sequence for every check, so issue ids are unique.
         issue_ids = IssueIds()
         anomalous_data = await asyncio.to_thread(
-            find_anomalies, enriched, sus_hop1_sccs, citations, issue_ids
+            find_anomalies, enriched, author_rings, citations, issue_ids
         )
 
-        ag = await asyncio.to_thread(build_author_graph, citations)
+        ag = build_author_graph(edge_counts, citations)
 
         # Run statistical validation using plain text extracted from PDF
         progress("info", "Checking statistical tests...")

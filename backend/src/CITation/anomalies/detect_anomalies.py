@@ -397,17 +397,17 @@ def generate_unreferenced_anomalies(enriched_papers, issue_ids):
     return anomalous_issues
 
 
-def find_anomalies(enriched, hop1_sccs_data, citations, issue_ids=None):
+def find_anomalies(enriched, author_rings, citations, issue_ids=None):
     """All citation issues: low relevance, then citation rings / self-citations
     not already flagged, then unreferenced entries not already flagged.
 
-    Pass ``issue_ids`` to share id numbering with other checks run after this
-    one (e.g. the statistical checks).
+    ``author_rings`` maps authors in a flagged citation ring to the ring's id
+    (see author_sus.find_citation_rings). Pass ``issue_ids`` to share id
+    numbering with other checks run after this one (e.g. the statistical
+    checks).
     """
     issue_ids = issue_ids or IssueIds()
-    author_to_group = {
-        node["id"]: node.get("group", 0) for node in hop1_sccs_data.get("nodes", [])
-    }
+    author_to_group = author_rings
     # Only manuscript (hop-0) authors count as "self" for self-citation.
     manuscript_authors = {
         author_id

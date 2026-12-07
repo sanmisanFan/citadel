@@ -1,7 +1,10 @@
 from CITation.data.process_references import process_markdown_string, parse_references
 from CITation.data.raw_ref_to_json import PaperProcessor
 
-from CITation.data.citation_graph_builder import build_author_graph
+from CITation.data.citation_graph_builder import (
+    author_citation_counts,
+    build_author_graph,
+)
 
 from pathlib import Path
 import pytest
@@ -75,7 +78,7 @@ def test_author_graph():
     with open(data_dir / "entity_keys.json", "r") as f:
         citations = json.load(f)["citations"]
 
-    ag = build_author_graph(citations)
+    ag = build_author_graph(author_citation_counts(citations), citations)
     print(ag)
 
 
