@@ -16,31 +16,26 @@ from fastapi import (
     UploadFile,
     Form,
 )
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from .data.utils import pdf_to_md_cascading, pdf_first_pages_text
 from .data.raw_ref_to_json import PaperProcessor
 from .data.process_references import process_markdown_string, parse_references
-from .anomalies.gpt_relevance import (
-    process_citation_mentions,
-    assign_scores_to_enriched_papers,
-)
-from .anomalies.author_sus import build_suspicious_authors_graph
-from .anomalies.detect_anomalies import find_anomalies
-from .anomalies.venue_sus import detect_suspicious_venues
-from .anomalies.stat_check import (
-    generate_statistical_anomalies,
-    pdf_to_plain_text,
-    preprocess_text,
-)
+from .anomalies.gpt_relevance import score_reference_mentions
+from .anomalies.author_sus import find_citation_rings
+from .anomalies.detect_anomalies import find_anomalies, mark_cited_issues
+from .anomalies.stat_check import generate_statistical_anomalies
+from .anomalies.issues import IssueIds
 
-from .data.citation_graph_builder import extract_info, build_author_graph
+from .data.citation_graph_builder import author_citation_counts, build_author_graph
 from .data.grobid import (
     is_grobid_available,
     extract_references_with_grobid,
-    extract_citation_mentions_with_grobid,
-    extract_formula_coordinates_with_grobid,
+    extract_target_to_label_map,
+    fetch_fulltext_tei,
+    parse_citation_mentions,
+    parse_formula_coordinates,
     extract_abstract_with_grobid,
 )
 from . import cache, llm
@@ -97,7 +92,6 @@ def save_debug_outputs(
     reference_mentions,
     tracker_summary=None,
     md_text=None,
-    pdf_contents=None,
     formula_coords=None,
 ):
     """DEBUGGING: Save all pipeline outputs to JSON files for debugging."""
@@ -110,10 +104,6 @@ def save_debug_outputs(
     else:
         # Avoid leaving stale markdown from a previous run masquerading as current.
         md_filepath.unlink(missing_ok=True)
-
-    if pdf_contents is not None:
-        plain_text = preprocess_text(pdf_to_plain_text(pdf_contents))
-        (DEBUG_OUTPUT_DIR / "paper_plain_text.txt").write_text(plain_text, encoding="utf-8")
 
     outputs = {
         "enriched_papers.json": enriched_papers,
@@ -155,10 +145,13 @@ def extract_references_grobid_with_fallback(
         progress_fn: Function to report progress
 
     Returns:
-        Tuple of (parsed_references, reference_mentions, md_text or None)
+        Tuple of (parsed_references, reference_mentions, md_text or None,
+        fulltext TEI or None). The TEI is GROBID's fulltext response, kept so
+        later steps (formula coordinates) don't ask GROBID for it again.
     """
     use_grobid = is_grobid_available()
     md_text = None  # Only create markdown if needed
+    fulltext_tei = None
 
     if use_grobid:
         progress_fn("info", "Extracting the bibliography and in-text citations…")
@@ -169,8 +162,12 @@ def extract_references_grobid_with_fallback(
             # the source PDF numbering when GROBID drops a non-publication
             # biblStruct entry (which leaves the survivors unlabelled and
             # shifts the enumerate-index fallback by one).
-            reference_mentions, label_map = extract_citation_mentions_with_grobid(
-                pdf_content
+            fulltext_tei = fetch_fulltext_tei(pdf_content)
+            reference_mentions = (
+                parse_citation_mentions(fulltext_tei) if fulltext_tei else {}
+            )
+            label_map = (
+                extract_target_to_label_map(fulltext_tei) if fulltext_tei else {}
             )
             parsed_refs, _ = extract_references_with_grobid(
                 pdf_content, label_map=label_map
@@ -184,7 +181,7 @@ def extract_references_grobid_with_fallback(
                     md_text = pdf_to_md_cascading(pdf_content)
                     reference_mentions, _ = process_markdown_string(md_text)
 
-                return parsed_refs, reference_mentions, md_text
+                return parsed_refs, reference_mentions, md_text, fulltext_tei
             else:
                 progress_fn(
                     "warning", "The primary extractor found no bibliography entries. Trying an alternate method."
@@ -213,7 +210,7 @@ def extract_references_grobid_with_fallback(
             f"Parsed {len(parsed_refs)} of {len(raw_references)} bibliography entries from the PDF text.",
         )
 
-    return parsed_refs, reference_mentions, md_text
+    return parsed_refs, reference_mentions, md_text, fulltext_tei
 
 
 if not llm.has_token():
@@ -318,7 +315,7 @@ async def analyze_pdf(paper_metadata, contents, progress):
     # Markdown is only created if needed (grobid fallback); pdf_to_md_cascading
     # prefers olmocr and falls back to pymupdf4llm.
     t0 = time()
-    parsed, reference_mentions, md_text = await asyncio.to_thread(
+    parsed, reference_mentions, md_text, fulltext_tei = await asyncio.to_thread(
         extract_references_grobid_with_fallback,
         contents,
         gpt_client,
@@ -341,17 +338,17 @@ async def analyze_pdf(paper_metadata, contents, progress):
     processor = PaperProcessor(gpt_client=gpt_client)
 
     t0 = time()
-    enriched, entity_keys = await asyncio.to_thread(
-        processor.process_papers, parsed, reference_mentions, progress
+    enriched, entities = await asyncio.to_thread(
+        processor.process_papers, parsed, reference_mentions, paper_metadata, progress
     )
+    citations = entities["citations"]
+    authors = entities["authors"]
+    venues = entities["venues"]
     pipeline_tracker.record(
         "enrichment_s2_openalex", time() - t0, {"papers": len(enriched)}
     )
     if parsed:
-        matched = sum(
-            not paper.get("could_not_find") and not paper.get("is_artificial")
-            for paper in enriched.values()
-        )
+        matched = sum(not paper.get("could_not_find") for paper in enriched.values())
         progress(
             "summary" if matched == len(parsed) else "warning",
             f"Found database metadata for {matched} of {len(parsed)} bibliography entries.",
@@ -374,23 +371,16 @@ async def analyze_pdf(paper_metadata, contents, progress):
     progress("info", "Assessing citation relevance…")
 
     t0 = time()
-    citation_assessments = await asyncio.to_thread(
-        process_citation_mentions, reference_mentions, enriched, gpt_client, progress
-    )
-    # why not just update this in process_citation_mentions?
-    # or better yet, just keep these as separate objects?
-    updated_enriched_papers = await asyncio.to_thread(
-        assign_scores_to_enriched_papers, enriched, citation_assessments
+    assessed = await asyncio.to_thread(
+        score_reference_mentions, enriched, gpt_client, progress
     )
     pipeline_tracker.record(
-        "relevance_assessment_gpt",
-        time() - t0,
-        {"assessments": len(citation_assessments)},
+        "relevance_assessment_gpt", time() - t0, {"mentions": assessed}
     )
     if context_count:
         scored = sum(
             mention.get("relevance_score") is not None
-            for paper in updated_enriched_papers.values()
+            for paper in enriched.values()
             for mention in paper.get("reference_mentions") or []
         )
         progress(
@@ -401,37 +391,30 @@ async def analyze_pdf(paper_metadata, contents, progress):
     progress("info", "Building citation graphs and checking for unusual patterns…")
 
     t0 = time()
-    citations, authors, venues = await asyncio.to_thread(
-        extract_info, entity_keys, paper_metadata
-    )
+    edge_counts = await asyncio.to_thread(author_citation_counts, citations)
+    author_rings = await asyncio.to_thread(find_citation_rings, edge_counts, citations)
 
-    # not used?
-    suspicious_sccs_g, sus_hop1_sccs, sccs_info = await asyncio.to_thread(
-        build_suspicious_authors_graph, authors, citations
-    )
-
+    # One id sequence for every check, so issue ids are unique.
+    issue_ids = IssueIds()
     anomalous_data = await asyncio.to_thread(
-        find_anomalies, updated_enriched_papers, sus_hop1_sccs, citations
-    )
-    # not used?
-    export_data_suspicious, export_data_hop, scc_details = await asyncio.to_thread(
-        detect_suspicious_venues, citations, venues
+        find_anomalies, enriched, author_rings, citations, issue_ids
     )
 
-    ag = await asyncio.to_thread(build_author_graph, citations)
+    ag = await asyncio.to_thread(build_author_graph, edge_counts, citations)
 
-    # Run statistical validation using plain text extracted from PDF
+    # Run statistical validation using plain text extracted from PDF, with
+    # GROBID's formula coordinates (if any) for precise highlighting.
     progress("info", "Checking reported statistical tests…")
     formula_coords = None
-    if await asyncio.to_thread(is_grobid_available):
+    if fulltext_tei:
         formula_coords = await asyncio.to_thread(
-            extract_formula_coordinates_with_grobid, contents
+            parse_formula_coordinates, fulltext_tei
         )
 
     stat_anomalies = await asyncio.to_thread(
         generate_statistical_anomalies,
         contents,
-        len(anomalous_data.get("identifiedIssue", [])) + 1,
+        issue_ids,
         0.01,
         formula_coords,
         progress,
@@ -439,37 +422,9 @@ async def analyze_pdf(paper_metadata, contents, progress):
     anomalous_data["identifiedIssue"].extend(stat_anomalies)
     progress("info", "Preparing the analysis results…")
 
-    # Set has_issue / id / cite_positions on citations based on anomalies.
-    # cite_positions is one record per [N] marker in the body of the
-    # manuscript; the frontend uses it to draw colored boxes around the
-    # marker glyphs themselves, not around the surrounding sentence.
-    anomalous_citation_keys = set()
-    paper_to_issues: dict[str, list[str]] = {}
-    for issue in anomalous_data.get("identifiedIssue", []):
-        for paper_key in issue.get("paper", []):
-            anomalous_citation_keys.add(paper_key)
-            paper_to_issues.setdefault(paper_key, []).append(issue["id"])
-
-    for citation_key, citation in citations.items():
-        citation["id"] = citation_key
-        citation["has_issue"] = citation_key in anomalous_citation_keys
-
-        issues_for_paper = paper_to_issues.get(citation_key, [])
-        positions: list[dict] = []
-        for mention in citation.get("reference_mentions", []) or []:
-            for occ in mention.get("occurrences", []) or []:
-                positions.append(
-                    {
-                        "page": occ.get("page"),
-                        "bbox": occ.get("marker_bbox"),
-                        "page_width": occ.get("page_width"),
-                        "page_height": occ.get("page_height"),
-                        "ref_label": occ.get("ref_label"),
-                        "has_issue": bool(issues_for_paper),
-                        "issues": list(issues_for_paper),
-                    }
-                )
-        citation["cite_positions"] = positions
+    # Flags citations and authors in place. Where each issue is in the PDF lives
+    # on the issue's own anchors.
+    mark_cited_issues(citations, authors, anomalous_data)
 
     pipeline_tracker.record(
         "build_graphs_and_anomalies",
@@ -484,7 +439,7 @@ async def analyze_pdf(paper_metadata, contents, progress):
     # debugging: save debug outputs including pipeline summary
     await asyncio.to_thread(
         save_debug_outputs,
-        updated_enriched_papers,
+        enriched,
         citations,
         authors,
         venues,
@@ -493,7 +448,6 @@ async def analyze_pdf(paper_metadata, contents, progress):
         reference_mentions,
         tracker_summary=pipeline_tracker.get_summary(),
         md_text=md_text,
-        pdf_contents=contents,
         formula_coords=formula_coords,
     )
 

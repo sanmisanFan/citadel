@@ -1,5 +1,5 @@
 import logging
-from pathlib import Path
+
 from pymupdf4llm import to_markdown
 import fitz  # PyMuPDF
 
@@ -83,21 +83,6 @@ def pdf_to_md_cascading(content) -> str:
         md = pdf_to_md_str(content)
         cache.put("markdown", key, md)
     return md
-
-
-def get_openalex_authors(openalex):
-    return [
-        {
-            "name": authorship.get("author", {}).get("display_name"),
-            "orcid": authorship.get("author", {}).get("orcid"),
-        }
-        for authorship in openalex.get("authorships", [])
-    ]
-
-
-def get_openalex_refs(openalex) -> list[str] | None:
-    refs = openalex.get("referenced_works", []) + openalex.get("related_works", [])
-    return refs if len(refs) > 0 else None
 
 
 def get_citation_keys(citation):

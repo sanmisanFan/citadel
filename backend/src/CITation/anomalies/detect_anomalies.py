@@ -1,5 +1,6 @@
 import logging
-import re
+
+from .issues import IssueIds, make_issue, short_title
 
 logger = logging.getLogger(__name__)
 
@@ -173,20 +174,41 @@ def build_anchors_from_mention(mention: dict) -> list[dict]:
     return anchors
 
 
-def generate_anomalous_json(enriched_papers):
+def mark_cited_issues(citations, authors, anomalous_data):
+    """Set the ``has_issue`` flags the frontend shows, in place.
+
+    Every citation gets ``id`` (its citation key) and ``has_issue`` (whether
+    any anomaly in ``anomalous_data`` names it). Every author gets
+    ``has_issue``: whether they wrote a flagged hop-1 reference.
+
+    Where in the manuscript each issue is lives on the issue itself, in its
+    ``anchors`` (see build_anchors_from_mention); the frontend boxes [N]
+    markers from those.
     """
-    Reads an enriched papers JSON file, extracts citations with low relevancy scores (1, 2, or 3 but not 0),
-    cleans the explanation text by removing 'score: X' and 'Explanation:', and returns the anomalous data.
+    flagged = {
+        paper_key
+        for issue in anomalous_data.get("identifiedIssue", [])
+        for paper_key in issue.get("paper", [])
+    }
+    flagged_authors = set()
+    for citation_key, citation in citations.items():
+        citation["id"] = citation_key
+        citation["has_issue"] = citation_key in flagged
+        if citation["has_issue"] and citation.get("hop") == 1:
+            flagged_authors.update(citation.get("author", []))
 
-    Parameters:
-        input_file (str): Path to the enriched papers JSON file.
+    for author in authors:
+        author["has_issue"] = author["id"] in flagged_authors
 
-    Returns:
-        dict: A dictionary with all identified anomalous citation issues.
+
+def generate_anomalous_json(enriched_papers, issue_ids):
+    """One "low relevancy" issue per mention scored 1-3 (0 means a bare
+    reference list entry, not a weak citation).
+
+    Returns {"identifiedIssue": [issue]}.
     """
 
     anomalous_issues = []
-    issue_id = 1
 
     for paper in enriched_papers.values():
         citation_key = paper.get("citation_key", "unknown")
@@ -196,135 +218,86 @@ def generate_anomalous_json(enriched_papers):
 
             # Identify low relevancy citations (score 1, 2, or 3, but not 0)
             if relevance_score is not None and 0 < relevance_score <= 3:
-                raw_explanation = mention.get("assessment", "No explanation provided.")
-
-                # (1) Remove "score: X" text (case-insensitive)
-                no_score = re.sub(r"(?i)\bscore:\s*\d+", "", raw_explanation).strip()
-
-                # (2) Remove leading "Explanation:" (case-insensitive)
-                cleaned_explanation = re.sub(
-                    r"(?i)^Explanation:\s*", "", no_score
-                ).strip()
-
-                # Fallback if explanation is empty after cleaning
                 final_explanation = (
-                    cleaned_explanation
-                    if cleaned_explanation
-                    else "No explanation provided."
+                    mention.get("assessment") or ""
+                ).strip() or "No explanation provided."
+
+                anomalous_issues.append(
+                    make_issue(
+                        issue_ids.next(),
+                        "lowRelevancy",
+                        "Low Relevancy",
+                        final_explanation,
+                        options={"citationRing": False, "selfCitation": False},
+                        paper=[citation_key],
+                        anchors=build_anchors_from_mention(mention),
+                    )
                 )
-
-                anchors = build_anchors_from_mention(mention)
-                # Primary page for the card display is the first anchor's
-                # page; the frontend uses individual anchors to scroll.
-                page_num = anchors[0]["page"] if anchors else mention.get("page", 1)
-
-                issue = {
-                    "id": f"issue-{issue_id}",
-                    "name": "citation",
-                    "displayName": "Citation Anomaly",
-                    "category": {
-                        "name": "lowRelevancy",
-                        "displayName": "Low Relevancy",
-                        "options": {"citationRing": False, "selfCitation": False},
-                    },
-                    "paper": [citation_key],
-                    "page": page_num,
-                    "explanation": final_explanation,
-                    "anchors": anchors,
-                }
-                anomalous_issues.append(issue)
-                issue_id += 1
 
     anomalous_json = {"identifiedIssue": anomalous_issues}
     return anomalous_json
 
 
-def update_anomalous_with_hop1_sccs(anomalous_data, hop1_sccs_data, citations):
+def ring_members(citation, author_to_group, manuscript_authors):
+    """Split a reference's authors who are in a flagged citation ring.
+
+    Returns (self_ids, ring_ids): ring members who are also authors of the
+    manuscript (a self-citation), and the other ring members (a citation ring).
+    Both are empty if none of its authors is in a ring.
     """
-    Updates the anomalous data by checking citations against hop-1 SCCs for:
-      1) Self-citation (a cited author is also an author of the manuscript).
-      2) Citation ring (cited author shares an SCC group with manuscript authors
-         but isn't on the manuscript itself).
-    Returns the updated data in memory (does NOT write a file).
+    self_ids, ring_ids = [], []
+    for author_id in citation.get("author", []):
+        if author_to_group.get(author_id, 0):
+            (self_ids if author_id in manuscript_authors else ring_ids).append(
+                author_id
+            )
+    return self_ids, ring_ids
+
+
+def update_anomalous_with_hop1_sccs(
+    anomalous_data, citations, author_to_group, manuscript_authors
+):
+    """Set the selfCitation / citationRing options on existing issues whose
+    reference has authors in a flagged citation ring (see ring_members).
+    Updates ``anomalous_data`` in place and returns it.
     """
-
-    # Build a lookup: author -> SCC group
-    author_to_group = {}
-    for node in hop1_sccs_data.get("nodes", []):
-        author_to_group[node["id"]] = node.get("group", 0)
-
-    citation_to_authors = {c_id: c["author"] for c_id, c in citations.items()}
-
-    # Manuscript (hop-0) authors — only these qualify as "self" for self-citation.
-    hop0_author_ids = set()
-    for c in citations.values():
-        if c.get("hop") == 0:
-            hop0_author_ids.update(c.get("author", []))
-
-    # 3) Update each anomalous issue
     for issue in anomalous_data["identifiedIssue"]:
-        category_options = issue["category"]["options"]
-
-        # Each "issue" might reference multiple "paper" IDs
+        options = issue["category"]["options"]
         for cited_paper_id in issue["paper"]:
-            if cited_paper_id not in citation_to_authors:
-                logger.warning(
-                    "Citation %s not found in citations_updated.json. Skipping.",
-                    cited_paper_id,
-                )
+            citation = citations.get(cited_paper_id)
+            if citation is None:
+                logger.warning("Citation %s not found. Skipping.", cited_paper_id)
                 continue
-
-            cited_authors = citation_to_authors[cited_paper_id]
-
-            # Check if any cited author is in a group != 0
-            for author_id in cited_authors:
-                author_group = author_to_group.get(author_id, 0)
-
-                if author_group != 0:
-                    if author_id in hop0_author_ids:
-                        category_options["selfCitation"] = True
-                        logger.debug(
-                            "%s: Marked as selfCitation (author %s is on the manuscript).",
-                            cited_paper_id,
-                            author_id,
-                        )
-                    else:
-                        category_options["citationRing"] = True
-                        logger.debug(
-                            "%s: Marked as citationRing (author in SCC group %s).",
-                            cited_paper_id,
-                            author_group,
-                        )
-
-                    # Once flagged, no need to check more authors for this paper in this issue
-                    break
-
+            self_ids, ring_ids = ring_members(
+                citation, author_to_group, manuscript_authors
+            )
+            if self_ids:
+                options["selfCitation"] = True
+            if ring_ids:
+                options["citationRing"] = True
+            if self_ids or ring_ids:
+                logger.debug(
+                    "%s: ring members on the manuscript %s, others %s.",
+                    cited_paper_id,
+                    self_ids,
+                    ring_ids,
+                )
     return anomalous_data
 
 
-def generate_scc_anomalies(hop1_sccs_data, citations, enriched_papers, existing_issue_ids):
+def generate_scc_anomalies(
+    citations,
+    enriched_papers,
+    flagged_citation_keys,
+    issue_ids,
+    author_to_group,
+    manuscript_authors,
+):
     """
     Create anomalies for citation rings/self-citations based on SCC data,
     even if the citations don't have low relevancy scores.
     """
     anomalous_issues = []
-    issue_id = max([int(id.split("-")[1]) for id in existing_issue_ids] + [0]) + 1
-
-    # Build a lookup: author -> SCC group
-    author_to_group = {}
-    for node in hop1_sccs_data.get("nodes", []):
-        author_to_group[node["id"]] = node.get("group", 0)
-
-    # Build a set of edges (source, target) with weights
-    links_data = hop1_sccs_data.get("links", [])
-    scc_edges = {}
-    for edge in links_data:
-        scc_edges[(edge["source"], edge["target"])] = edge.get("value", 1)
-
-    citation_to_authors = {c_id: c["author"] for c_id, c in citations.items()}
-
-    # Track which citations already have anomalies
-    already_flagged = existing_issue_ids
 
     # Build a lookup from citation_key to enriched paper data
     citation_key_to_paper = {}
@@ -333,12 +306,6 @@ def generate_scc_anomalies(hop1_sccs_data, citations, enriched_papers, existing_
         if ck:
             citation_key_to_paper[ck] = paper
 
-    # Get hop-0 (current paper being reviewed) authors
-    hop0_author_ids = set()
-    for c_id, c in citations.items():
-        if c.get("hop") == 0:
-            hop0_author_ids.update(c.get("author", []))
-
     # Check each hop-1 citation for SCC involvement
     for citation_key, citation in citations.items():
         hop = citation.get("hop")
@@ -346,23 +313,14 @@ def generate_scc_anomalies(hop1_sccs_data, citations, enriched_papers, existing_
             continue
 
         # Skip if already has an anomaly
-        if citation_key in already_flagged:
+        if citation_key in flagged_citation_keys:
             continue
 
-        cited_authors = citation.get("author", [])
-        is_self_citation = False
-        is_citation_ring = False
-        overlapping_author_ids = []
-
-        for author_id in cited_authors:
-            author_group = author_to_group.get(author_id, 0)
-            if author_group != 0:
-                # Self-citation only when the cited author is on the manuscript (hop-0).
-                if author_id in hop0_author_ids:
-                    is_self_citation = True
-                    overlapping_author_ids.append(author_id)
-                else:
-                    is_citation_ring = True
+        self_ids, ring_ids = ring_members(
+            citation, author_to_group, manuscript_authors
+        )
+        is_self_citation = bool(self_ids)
+        is_citation_ring = bool(ring_ids)
 
         if is_self_citation or is_citation_ring:
             # Build anchors from every paragraph that mentions this citation,
@@ -373,61 +331,47 @@ def generate_scc_anomalies(hop1_sccs_data, citations, enriched_papers, existing_
             if paper:
                 for mention in paper.get("reference_mentions", []) or []:
                     anchors.extend(build_anchors_from_mention(mention))
-            page_num = anchors[0]["page"] if anchors else 1
 
-            category_name = "selfCitation" if is_self_citation else "citationRing"
-            display_name = "Self Citation" if is_self_citation else "Citation Ring"
-
-            # Get citation details for better explanation
             cite_number = citation.get("cite_number", "?")
-            title = citation.get("title", "Unknown title")
-
-            # Build informative explanation
+            title = short_title(citation.get("title"))
             if is_self_citation:
-                num_overlapping = len(overlapping_author_ids)
                 explanation = (
                     f"[{cite_number}] Self-citation detected (hop-{hop} reference).\n"
-                    f"{num_overlapping} author(s) of this reference are also authors of the manuscript being reviewed.\n"
-                    f"Title: \"{title[:80]}{'...' if len(title) > 80 else ''}\""
+                    f"{len(self_ids)} author(s) of this reference are also authors of the manuscript being reviewed.\n"
+                    f'Title: "{title}"'
                 )
             else:
                 explanation = (
                     f"[{cite_number}] Citation ring pattern detected (hop-{hop} reference).\n"
                     f"Authors of this paper show unusually high mutual citation rates with manuscript authors.\n"
-                    f"Title: \"{title[:80]}{'...' if len(title) > 80 else ''}\""
+                    f'Title: "{title}"'
                 )
 
-            issue = {
-                "id": f"issue-{issue_id}",
-                "name": "citation",
-                "displayName": "Citation Anomaly",
-                "category": {
-                    "name": category_name,
-                    "displayName": display_name,
-                    "options": {
+            anomalous_issues.append(
+                make_issue(
+                    issue_ids.next(),
+                    "selfCitation" if is_self_citation else "citationRing",
+                    "Self Citation" if is_self_citation else "Citation Ring",
+                    explanation,
+                    options={
                         "citationRing": is_citation_ring,
                         "selfCitation": is_self_citation,
                     },
-                },
-                "paper": [citation_key],
-                "page": page_num,
-                "explanation": explanation,
-                "anchors": anchors,
-            }
-            anomalous_issues.append(issue)
-            issue_id += 1
+                    paper=[citation_key],
+                    anchors=anchors,
+                )
+            )
 
     return anomalous_issues
 
 
-def generate_unreferenced_anomalies(enriched_papers, next_issue_id):
+def generate_unreferenced_anomalies(enriched_papers, issue_ids):
     """
     Flag references that appear in the bibliography but are never cited in the
     body of the manuscript (i.e. no reference_mentions). Returns a list of
     issues with category "unreferenced".
     """
     anomalous_issues = []
-    issue_id = next_issue_id
 
     for paper in enriched_papers.values():
         citation_key = paper.get("citation_key")
@@ -437,69 +381,79 @@ def generate_unreferenced_anomalies(enriched_papers, next_issue_id):
         if mentions:
             continue
 
-        cite_number = paper.get("cite_number", "?")
-        title = paper.get("title", "Unknown title")
         explanation = (
-            f"[{cite_number}] Unreferenced bibliography entry.\n"
+            f"[{paper.get('cite_number', '?')}] Unreferenced bibliography entry.\n"
             f"This reference is listed in the bibliography but never cited in the body of the manuscript.\n"
-            f"Title: \"{title[:80]}{'...' if len(title) > 80 else ''}\""
+            f'Title: "{short_title(paper.get("title"))}"'
         )
-
-        issue = {
-            "id": f"issue-{issue_id}",
-            "name": "citation",
-            "displayName": "Citation Anomaly",
-            "category": {
-                "name": "unreferenced",
-                "displayName": "Unreferenced",
-                "options": {
+        anomalous_issues.append(
+            make_issue(
+                issue_ids.next(),
+                "unreferenced",
+                "Unreferenced",
+                explanation,
+                options={
                     "citationRing": False,
                     "selfCitation": False,
                     "unreferenced": True,
                 },
-            },
-            "paper": [citation_key],
-            "page": None,
-            "explanation": explanation,
-            "anchors": [],
-        }
-        anomalous_issues.append(issue)
-        issue_id += 1
+                paper=[citation_key],
+            )
+        )
 
     return anomalous_issues
 
 
-def find_anomalies(enriched, hop1_sccs_data, citations):
-    anomalous_data = generate_anomalous_json(enriched)
-    anomalous_data = update_anomalous_with_hop1_sccs(anomalous_data, hop1_sccs_data, citations)
+def find_anomalies(enriched, author_rings, citations, issue_ids=None):
+    """All citation issues: low relevance, then citation rings / self-citations
+    not already flagged, then unreferenced entries not already flagged.
 
-    # Get existing issue paper IDs to avoid duplicates
-    existing_paper_ids = set()
-    for issue in anomalous_data.get("identifiedIssue", []):
-        for paper_key in issue.get("paper", []):
-            existing_paper_ids.add(paper_key)
+    ``author_rings`` maps authors in a flagged citation ring to the ring's id
+    (see author_sus.find_citation_rings). Pass ``issue_ids`` to share id
+    numbering with other checks run after this one (e.g. the statistical
+    checks).
+    """
+    issue_ids = issue_ids or IssueIds()
+    author_to_group = author_rings
+    # Only manuscript (hop-0) authors count as "self" for self-citation.
+    manuscript_authors = {
+        author_id
+        for c in citations.values()
+        if c.get("hop") == 0
+        for author_id in c.get("author", [])
+    }
+
+    anomalous_data = generate_anomalous_json(enriched, issue_ids)
+    update_anomalous_with_hop1_sccs(
+        anomalous_data, citations, author_to_group, manuscript_authors
+    )
+
+    def flagged_citation_keys():
+        return {
+            paper_key
+            for issue in anomalous_data["identifiedIssue"]
+            for paper_key in issue.get("paper", [])
+        }
 
     # Generate additional anomalies for SCCs not already flagged
     scc_anomalies = generate_scc_anomalies(
-        hop1_sccs_data, citations, enriched, existing_paper_ids
+        citations,
+        enriched,
+        flagged_citation_keys(),
+        issue_ids,
+        author_to_group,
+        manuscript_authors,
     )
     anomalous_data["identifiedIssue"].extend(scc_anomalies)
 
-    for issue in scc_anomalies:
-        for paper_key in issue.get("paper", []):
-            existing_paper_ids.add(paper_key)
-
     # Skip papers that already have an anomaly so we don't double-flag.
+    flagged = flagged_citation_keys()
     remaining_enriched = {
         ref_id: paper
         for ref_id, paper in enriched.items()
-        if paper.get("citation_key") not in existing_paper_ids
+        if paper.get("citation_key") not in flagged
     }
-    next_issue_id = max(
-        [int(issue["id"].split("-")[1]) for issue in anomalous_data["identifiedIssue"]]
-        + [0]
-    ) + 1
-    unreferenced = generate_unreferenced_anomalies(remaining_enriched, next_issue_id)
+    unreferenced = generate_unreferenced_anomalies(remaining_enriched, issue_ids)
     anomalous_data["identifiedIssue"].extend(unreferenced)
 
     return anomalous_data

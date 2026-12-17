@@ -9,20 +9,9 @@ from math import isclose
 from scipy.stats import t as t_dist, f as f_dist, chi2 as chi2_dist
 import fitz  # pymupdf
 
+from .issues import IssueIds, make_issue
+
 logger = logging.getLogger(__name__)
-
-
-def pdf_to_plain_text(pdf_bytes):
-    """
-    Extract plain text directly from PDF bytes.
-    This avoids markdown formatting artifacts that interfere with pattern matching.
-    """
-    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-    text = ""
-    for page in doc:
-        text += page.get_text("text")
-    doc.close()
-    return text
 
 
 def pdf_to_pages(pdf_bytes):
@@ -168,34 +157,6 @@ PATTERNS = {
 }
 
 
-def find_all_tests(text):
-    """Find all statistical tests in text."""
-    results = {
-        'f_tests': [],
-        't_tests': [],
-        'chi_square_tests': [],
-        'correlations': [],
-    }
-
-    for pattern in PATTERNS['f_test']:
-        for match in pattern.findall(text):
-            results['f_tests'].append(match)
-
-    for pattern in PATTERNS['t_test']:
-        for match in pattern.findall(text):
-            results['t_tests'].append(match)
-
-    for pattern in PATTERNS['chi_square']:
-        for match in pattern.findall(text):
-            results['chi_square_tests'].append(match)
-
-    for pattern in PATTERNS['correlation']:
-        for match in pattern.findall(text):
-            results['correlations'].append(match)
-
-    return results
-
-
 def validate_f_test(df1, df2, f_value, p_operator, reported_p, tolerance=0.01):
     """Validate an F-test result."""
     errors = []
@@ -303,117 +264,6 @@ def validate_chi_square(df, chi_value, p_operator, reported_p, tolerance=0.01):
     return is_valid, errors, computed_p
 
 
-def extract_context(text, match_str, context_chars=100):
-    """Extract surrounding context for a statistical test mention."""
-    idx = text.find(match_str)
-    if idx == -1:
-        return match_str
-    start = max(0, idx - context_chars)
-    end = min(len(text), idx + len(match_str) + context_chars)
-    context = text[start:end]
-    if start > 0:
-        context = "..." + context
-    if end < len(text):
-        context = context + "..."
-    return context
-
-
-def validate_statistics_in_text(text, tolerance=0.01):
-    """
-    Validate all statistical tests found in text.
-
-    Returns:
-        List of anomaly dictionaries for invalid tests.
-    """
-    # Preprocess text to handle encoding issues
-    text = preprocess_text(text)
-
-    anomalies = []
-    tests = find_all_tests(text)
-    issue_counter = 1
-
-    # Validate F-tests
-    for match in tests['f_tests']:
-        if len(match) == 5:
-            df1_str, df2_str, f_val_str, p_op, p_val_str = match
-        else:
-            continue
-
-        df1 = parse_number(df1_str)
-        df2 = parse_number(df2_str)
-        f_val = parse_number(f_val_str)
-        p_val = parse_number(p_val_str)
-
-        if df1 is None or df2 is None or f_val is None or p_val is None:
-            continue
-
-        is_valid, errors, computed_p = validate_f_test(df1, df2, f_val, p_op, p_val, tolerance)
-
-        if not is_valid:
-            test_str = f"F({df1}, {df2}) = {f_val}, p {p_op} {p_val}"
-            anomalies.append({
-                "test_type": "F-test (ANOVA)",
-                "reported": test_str,
-                "errors": errors,
-                "computed_p": computed_p,
-                "sentence": test_str,
-            })
-
-    # Validate t-tests
-    for match in tests['t_tests']:
-        if len(match) == 4:
-            df_str, t_val_str, p_op, p_val_str = match
-        else:
-            continue
-
-        df = parse_number(df_str)
-        t_val = parse_number(t_val_str)
-        p_val = parse_number(p_val_str)
-
-        if df is None or t_val is None or p_val is None:
-            continue
-
-        is_valid, errors, computed_p = validate_t_test(df, t_val, p_op, p_val, tolerance)
-
-        if not is_valid:
-            test_str = f"t({df}) = {t_val}, p {p_op} {p_val}"
-            anomalies.append({
-                "test_type": "t-test",
-                "reported": test_str,
-                "errors": errors,
-                "computed_p": computed_p,
-                "sentence": test_str,
-            })
-
-    # Validate chi-square tests
-    for match in tests['chi_square_tests']:
-        if len(match) == 4:
-            df_str, chi_val_str, p_op, p_val_str = match
-        else:
-            continue
-
-        df = parse_number(df_str)
-        chi_val = parse_number(chi_val_str)
-        p_val = parse_number(p_val_str)
-
-        if df is None or chi_val is None or p_val is None:
-            continue
-
-        is_valid, errors, computed_p = validate_chi_square(df, chi_val, p_op, p_val, tolerance)
-
-        if not is_valid:
-            test_str = f"χ²({df}) = {chi_val}, p {p_op} {p_val}"
-            anomalies.append({
-                "test_type": "Chi-square test",
-                "reported": test_str,
-                "errors": errors,
-                "computed_p": computed_p,
-                "sentence": test_str,
-            })
-
-    return anomalies
-
-
 def find_tests_with_positions(text):
     """
     Find all statistical tests in text with their positions.
@@ -517,14 +367,14 @@ def find_matching_coordinate(test_text, formula_coords, page_num):
 
 
 def generate_statistical_anomalies(
-    pdf_bytes, start_issue_id=1, tolerance=0.01, formula_coords=None, progress_fn=None
+    pdf_bytes, issue_ids=None, tolerance=0.01, formula_coords=None, progress_fn=None
 ):
     """
     Generate anomaly objects for invalid statistical tests.
 
     Args:
         pdf_bytes: Raw PDF bytes to extract text from
-        start_issue_id: Starting ID for issues
+        issue_ids: IssueIds shared with the other checks, so ids stay unique
         tolerance: Tolerance for p-value comparison
         formula_coords: Optional list of GROBID formula coordinates for exact bbox
         progress_fn: Optional callback for reporting validation coverage
@@ -535,7 +385,7 @@ def generate_statistical_anomalies(
     # Extract text page by page
     pages = pdf_to_pages(pdf_bytes)
     issues = []
-    issue_id = start_issue_id
+    issue_ids = issue_ids or IssueIds()
     checked = 0
 
     for page_num, raw_text in pages:
@@ -644,23 +494,19 @@ def generate_statistical_anomalies(
                         page_num,
                     )
 
-                issue = {
-                    "id": f"issue-stat-{issue_id}",
-                    "name": "statistic",
-                    "displayName": "Statistical Anomaly",
-                    "category": {
-                        "name": "testFailure",
-                        "displayName": "Test Failure",
-                        "options": {},
-                    },
-                    "paper": [],
-                    "page": page_num,
-                    "explanation": (
+                issue = make_issue(
+                    issue_ids.next(),
+                    "testFailure",
+                    "Test Failure",
+                    (
                         f"{test_type_name} validation failed.\n"
                         f"Reported: {test_str}\n"
                         f"Issues: {'; '.join(errors)}"
                     ),
-                    "anchors": [
+                    name="statistic",
+                    display_name="Statistical Anomaly",
+                    page=page_num,
+                    anchors=[
                         {
                             "page": page_num,
                             "marker_bbox": bbox,
@@ -670,9 +516,8 @@ def generate_statistical_anomalies(
                             "sentence": sentence,
                         }
                     ],
-                }
+                )
                 issues.append(issue)
-                issue_id += 1
 
     if progress_fn:
         if checked:
