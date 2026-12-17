@@ -1,7 +1,10 @@
 from CITation.data.process_references import process_markdown_string, parse_references
 from CITation.data.raw_ref_to_json import PaperProcessor
 
-from CITation.data.citation_graph_builder import extract_info, build_author_graph
+from CITation.data.citation_graph_builder import (
+    author_citation_counts,
+    build_author_graph,
+)
 
 from pathlib import Path
 import pytest
@@ -37,45 +40,83 @@ def test_parsing_samples(sample, gpt_client):
         json.dump(parsed, f)
 
 
-def test_sample_paper_processor(sample, gpt_client):
+def test_sample_paper_processor(sample, gpt_client, test_paper_metadata):
     reference_mentions, raw_references = process_markdown_string(sample)
     pp = PaperProcessor()
     with open(data_dir / "sample_parsed_refs.json", "r") as f:
         parsed = json.load(f)
-    enriched, entity_keys = pp.process_papers(parsed, reference_mentions)
+    enriched, entities = pp.process_papers(
+        parsed, reference_mentions, test_paper_metadata
+    )
 
     with open(data_dir / "sample_enriched.json", "w") as f:
         json.dump(enriched, f)
 
     with open(data_dir / "sample_entity_keys.json", "w") as f:
-        json.dump(entity_keys, f)
+        json.dump(entities, f)
 
 
 @pytest.mark.slow
-def test_paper_processor(test_md, gpt_client):
+def test_paper_processor(test_md, gpt_client, test_paper_metadata):
     reference_mentions, raw_references = process_markdown_string(test_md)
 
     parsed = parse_references(gpt_client, raw_references)
     pp = PaperProcessor()
-    enriched, entity_keys = pp.process_papers(parsed, reference_mentions)
+    enriched, entities = pp.process_papers(
+        parsed, reference_mentions, test_paper_metadata
+    )
 
     print(enriched)
     with open(data_dir / "enriched.json", "w") as f:
         json.dump(enriched, f)
 
     with open(data_dir / "entity_keys.json", "w") as f:
-        json.dump(entity_keys, f)
+        json.dump(entities, f)
 
 
-def test_extraction(test_paper_metadata):
+def test_author_graph():
     with open(data_dir / "entity_keys.json", "r") as f:
-        entity_keys = json.load(f)
+        citations = json.load(f)["citations"]
 
-    citations, authors, venues = extract_info(entity_keys, test_paper_metadata)
-
-    print(citations)
-    print(authors)
-    print(venues)
-
-    ag = build_author_graph(citations)
+    ag = build_author_graph(author_citation_counts(citations), citations)
     print(ag)
+
+
+def test_hop2_reference_reuses_known_paper_and_its_venue(monkeypatch):
+    monkeypatch.setenv("S2_API_KEY", "test")
+    pp = PaperProcessor()
+    a = pp._resolve_author(name="Ann Lee")
+    enriched = [
+        {
+            "title": "P1",
+            "author": [a],
+            "venue": "Journal One",
+            "ref_id": 1,
+            "doi": "10.1/p1",
+            "enriched_references": [
+                # Same paper as P1 (DOI differs only in case), venue spelled differently.
+                {
+                    "title": "P1",
+                    "doi": "https://doi.org/10.1/P1",
+                    "author": [a],
+                    "venue": "J. One",
+                },
+                {"title": "New", "author": [a], "venue": "Journal Two"},
+            ],
+        }
+    ]
+
+    _, entities = pp.assign_entity_keys(
+        enriched, {"title": "M", "authors": ["Ann Lee"], "year": "2026"}
+    )
+
+    refs = enriched[0]["enriched_references"]
+    assert [r["citation_key"] for r in refs] == ["citation-1", "citation-2"]
+    assert [r["venue"] for r in refs] == ["venue-1", "venue-2"]
+    assert [v["standardized_name"] for v in entities["venues"]] == [
+        "Journal One",
+        "Journal Two",
+    ]
+    assert entities["authors"] == [
+        {"id": a, "raw_name": "Ann Lee", "standardized_name": "Ann Lee", "orcid": None}
+    ]

@@ -10,7 +10,7 @@ import "./style.css";
 const prepareAuthorGraph = (graph, authors, includeNode) => {
   if (!graph?.nodes || !graph.links) return null;
 
-  // The graph visualization mutates its nodes and links.
+  // Copy, so the names and flags added below don't end up in the app's state.
   const data = JSON.parse(JSON.stringify(graph));
   const authorsById = new Map(authors.map(author => [author.id, author]));
   data.nodes = data.nodes.filter(includeNode);
@@ -43,15 +43,11 @@ export const OverviewCard = ({
   const [citationSources, setCitationSources] = useState([]);
   const [popoverVisible, setPopoverVisible] = useState(false);
 
-  const graphData = useMemo(() =>
-    prepareAuthorGraph(authorGraphDataRaw, author, node => node.group !== 0),
-    [authorGraphDataRaw, author]
-  );
+  // Every author view shows the same set: authors of the cited papers.
   const adjacencyMatrixData = useMemo(() => {
     const citedAuthors = new Set(citation.filter(source => source.hop === 1).flatMap(source => source.author || []));
     return prepareAuthorGraph(authorGraphDataRaw, author, node => citedAuthors.has(node.id));
   }, [authorGraphDataRaw, author, citation]);
-  const authorCardGraphData = JSON.parse(JSON.stringify(adjacencyMatrixData));
 
   // Helper function to get author object by ID
   const getAuthorById = (authorId) => {
@@ -238,7 +234,7 @@ export const OverviewCard = ({
                     content={<AuthorInfoCard 
                                 author={getAuthorById(author.id)}
                                 citation={citation}
-                                authorGraphData={authorCardGraphData}
+                                authorGraphData={adjacencyMatrixData}
                                 anomalous={anomalous}
                                 anomalousColorScheme={anomalousColorScheme}
                                 source={'overview'}
@@ -299,7 +295,7 @@ export const OverviewCard = ({
                         content={<AuthorInfoCard 
                                     author={getAuthorById(item.id)}
                                     citation={citation}
-                                    authorGraphData={authorCardGraphData}
+                                    authorGraphData={adjacencyMatrixData}
                                     anomalous={anomalous}
                                     anomalousColorScheme={anomalousColorScheme}
                                     source={'model'}
@@ -325,7 +321,7 @@ export const OverviewCard = ({
                       >
                         {autherGraphFlag === 'graph' && <AuthorGraph 
                           authorID={'overview'}
-                          graphData={graphData}
+                          graphData={adjacencyMatrixData}
                           author={author}
                           height={900}
                           graphSource={'overview'}
@@ -337,30 +333,6 @@ export const OverviewCard = ({
                         />}
                       </div>
                     </div>
-                  {/*<List
-                    style={{
-                      height: 800,
-                      overflow: 'auto'
-                    }}
-                    dataSource={hop1CitedAuthors}
-                    renderItem={(item) => (
-                      <List.Item>
-                        <Text strong>{item.name}</Text>
-                        <Text type={item.issueCount > 0 ? 'danger' : 'success'}>
-                          {item.issueCount > 0 ? `[${item.issueCount}/${item.totalCount}]` : `[${item.totalCount}]`}
-                        </Text>
-                      </List.Item>
-                    )}
-                  />*/}
-                  {/*<AdjacencyMatrixPanel 
-                    graphData={graphData}
-                    author={author}
-                    citation={citation}
-                  />*/}
-                  {/*<AuthorGraph 
-                    graphData={graphData}
-                    author={author}
-                  />*/}
               </Modal>
         </Descriptions.Item>
         <Descriptions.Item label="Most Cited Venues">

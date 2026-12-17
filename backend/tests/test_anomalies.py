@@ -1,3 +1,4 @@
+import re
 import pytest
 import json
 from pathlib import Path
@@ -5,40 +6,36 @@ from threading import Event
 
 from CITation.anomalies import gpt_relevance
 from CITation.anomalies.gpt_relevance import (
-    process_citation_mentions,
-    assign_scores_to_enriched_papers,
+    score_reference_mentions,
 )
-from CITation.anomalies.author_sus import build_suspicious_authors_graph
+from CITation.anomalies.author_sus import find_citation_rings
+from CITation.data.citation_graph_builder import author_citation_counts
+from CITation.anomalies.issues import IssueIds
 from CITation.anomalies.detect_anomalies import (
     build_anchors_from_mention,
+    mark_cited_issues,
     find_anomalies,
     generate_anomalous_json,
     generate_scc_anomalies,
 )
-from CITation.anomalies.venue_sus import detect_suspicious_venues
 
 from CITation.data.process_references import process_markdown_string
-from CITation.data.citation_graph_builder import extract_info
 
 data_dir = Path(__file__).parent / "data"
 
 
+def load_entities():
+    with open(data_dir / "entity_keys.json", "r") as f:
+        entities = json.load(f)
+    return entities["citations"], entities["authors"], entities["venues"]
+
+
 @pytest.mark.slow
-def test_citation_relevance(
-    sample_enriched, sample_entity_keys, sample_refs_and_mentions, gpt_client
-):
-    ref_mentions, _ = sample_refs_and_mentions
-
-    citation_assessments = process_citation_mentions(
-        ref_mentions, sample_enriched, gpt_client
-    )
-
-    updated_enriched_papers = assign_scores_to_enriched_papers(
-        sample_enriched, citation_assessments
-    )
+def test_citation_relevance(sample_enriched, gpt_client):
+    score_reference_mentions(sample_enriched, gpt_client)
 
     with open(data_dir / "updated_enriched.json", "w") as f:
-        json.dump(updated_enriched_papers, f)
+        json.dump(sample_enriched, f)
 
 
 def test_citation_scoring_reports_completion_while_an_earlier_context_is_running(monkeypatch):
@@ -46,75 +43,64 @@ def test_citation_scoring_reports_completion_while_an_earlier_context_is_running
     calls = []
     updates = []
 
-    def assess(citation_key, text, summary, client):
+    def assess(ref_number, text, summary, client):
         calls.append(text)
         if text == "repeated context":
             assert release_first_context.wait(5), "No progress from another context"
         if text == "failed context":
             raise ValueError("Could not score context")
-        return "Score: 5"
+        return {"score": 5, "explanation": "Relevant."}
 
     def progress(kind, message):
         updates.append((kind, message))
         release_first_context.set()
 
     monkeypatch.setattr(gpt_relevance, "assess_citation_relevance", assess)
-    results = process_citation_mentions(
-        {
-            1: [
+    enriched = {
+        "1": {
+            "abstract": "A paper about citations.",
+            "reference_mentions": [
                 {"text": "repeated context", "page": 2},
                 "failed context",
                 {"text": "repeated context", "page": 4},
             ],
-            2: ["missing abstract context"],
         },
-        {"1": {"abstract": "A paper about citations."}},
-        client=None,
-        progress_fn=progress,
-    )
+        "2": {"reference_mentions": ["missing abstract context"]},
+    }
+    assessed = score_reference_mentions(enriched, client=None, progress_fn=progress)
 
+    assert assessed == 3
     assert sorted(calls) == ["failed context", "repeated context"]
     assert updates == [
         ("progress", "Checked 1 of 2 citation contexts."),
         ("progress", "Checked 2 of 2 citation contexts."),
     ]
-    assert results == {
-        "1": [
-            {"excerpt": "repeated context", "page": 2, "assessment": "Score: 5"},
-            {
-                "excerpt": "failed context",
-                "page": 1,
-                "assessment": "Assessment failed",
-                "error": "Could not score context",
-            },
-            {"excerpt": "repeated context", "page": 4, "assessment": "Score: 5"},
-        ],
-    }
+    relevant = {"relevance_score": 5, "assessment": "Relevant."}
+    assert enriched["1"]["reference_mentions"] == [
+        {"text": "repeated context", "page": 2, **relevant},
+        {
+            "text": "failed context",
+            "page": 1,
+            "relevance_score": None,
+            "assessment": "Assessment failed",
+        },
+        {"text": "repeated context", "page": 4, **relevant},
+    ]
 
 
-def test_sus_authors(test_paper_metadata):
-    with open(data_dir / "entity_keys.json", "r") as f:
-        entity_keys = json.load(f)
+def test_sus_authors():
+    citations, authors, venues = load_entities()
+    rings = find_citation_rings(author_citation_counts(citations), citations)
 
-    citations, authors, venues = extract_info(entity_keys, test_paper_metadata)
-    suspicious_sccs_g, sus_hop1_sccs, sccs_info = build_suspicious_authors_graph(
-        authors, citations
-    )
-
-    print(suspicious_sccs_g, sus_hop1_sccs, sccs_info)
+    print(rings)
 
 
-def test_anomalies(test_paper_metadata):
+def test_anomalies():
     with open(data_dir / "updated_enriched.json", "r") as f:
         enriched = json.load(f)
-    with open(data_dir / "entity_keys.json", "r") as f:
-        entity_keys = json.load(f)
-
-    citations, authors, venues = extract_info(entity_keys, test_paper_metadata)
-    suspicious_sccs_g, sus_hop1_sccs, sccs_info = build_suspicious_authors_graph(
-        authors, citations
-    )
-    anomalies = find_anomalies(enriched, sus_hop1_sccs, citations)
+    citations, authors, venues = load_entities()
+    rings = find_citation_rings(author_citation_counts(citations), citations)
+    anomalies = find_anomalies(enriched, rings, citations)
     print(anomalies)
 
 
@@ -153,12 +139,12 @@ def test_build_anchors_from_mention_emits_one_anchor_per_occurrence():
     assert anchors[1]["ref_label"] == "[3]"
 
 
-def test_assign_scores_preserves_occurrences_and_per_ref_page():
+def test_score_reference_mentions_preserves_occurrences_and_per_ref_page(
+    monkeypatch,
+):
     """Same paragraph carries different per-ref pages (e.g. the intro
-    paragraph that cites [21] on page 1 and [3] on page 2). A text-only
-    assessment lookup used to overwrite the page across refs and drop the
-    ``occurrences`` array entirely. Keying by (ref, text) and preserving the
-    original mention dict prevents both regressions.
+    paragraph that cites [21] on page 1 and [3] on page 2). Each ref's mention
+    keeps its own page and ``occurrences`` and gets its own score.
     """
     intro_text = (
         "Critical problems slip through: statistical inconsistencies [21], "
@@ -167,6 +153,7 @@ def test_assign_scores_preserves_occurrences_and_per_ref_page():
     enriched_papers = {
         "21": {
             "citation_key": "citation-21",
+            "abstract": "About 21.",
             "reference_mentions": [
                 {
                     "text": intro_text,
@@ -186,6 +173,7 @@ def test_assign_scores_preserves_occurrences_and_per_ref_page():
         },
         "3": {
             "citation_key": "citation-3",
+            "abstract": "About 3.",
             "reference_mentions": [
                 {
                     "text": intro_text,
@@ -204,22 +192,30 @@ def test_assign_scores_preserves_occurrences_and_per_ref_page():
             ],
         },
     }
-    citation_assessments = {
-        "21": [{"excerpt": intro_text, "page": 1, "assessment": "Score: 1\nLow relevance."}],
-        "3": [{"excerpt": intro_text, "page": 2, "assessment": "Score: 2\nWeak support."}],
+    replies = {
+        "21": '{"score": 1, "explanation": "Low relevance."}',
+        "3": '{"score": 2, "explanation": "Weak support."}',
     }
 
-    updated = assign_scores_to_enriched_papers(enriched_papers, citation_assessments)
+    def fake_chat(client, messages, **kw):
+        ref = re.search(r"citation \[(\d+)\]", messages[0]["content"]).group(1)
+        return replies[ref]
 
-    m21 = updated["21"]["reference_mentions"][0]
-    m3 = updated["3"]["reference_mentions"][0]
+    monkeypatch.setattr(gpt_relevance.llm, "chat", fake_chat)
+    original = enriched_papers["21"]["reference_mentions"][0]
+
+    assert score_reference_mentions(enriched_papers, client=None) == 2
+
+    m21 = enriched_papers["21"]["reference_mentions"][0]
+    m3 = enriched_papers["3"]["reference_mentions"][0]
 
     assert m21["page"] == 1
     assert m3["page"] == 2
     assert m21["occurrences"][0]["page"] == 1
     assert m3["occurrences"][0]["page"] == 2
-    assert m21["relevance_score"] == 1
-    assert m3["relevance_score"] == 2
+    assert (m21["relevance_score"], m21["assessment"]) == (1, "Low relevance.")
+    assert (m3["relevance_score"], m3["assessment"]) == (2, "Weak support.")
+    assert "relevance_score" not in original  # scored copies, not the originals
 
 
 def test_generate_anomalous_json_uses_first_anchor_page():
@@ -231,7 +227,7 @@ def test_generate_anomalous_json_uses_first_anchor_page():
                 {
                     "text": text,
                     "relevance_score": 2,
-                    "assessment": "Explanation: score: 2 Weak support.",
+                    "assessment": "Weak support.",
                     "occurrences": [
                         {
                             "char_offset": text.index("[8]"),
@@ -255,7 +251,7 @@ def test_generate_anomalous_json_uses_first_anchor_page():
         }
     }
 
-    anomalous = generate_anomalous_json(enriched)
+    anomalous = generate_anomalous_json(enriched, IssueIds())
     issue = anomalous["identifiedIssue"][0]
 
     assert issue["page"] == 6
@@ -322,10 +318,14 @@ def test_generate_scc_anomalies_collects_all_anchor_pages_and_keeps_primary_page
     }
 
     anomalies = generate_scc_anomalies(
-        hop1_sccs_data,
         citations,
         enriched,
-        existing_issue_ids=set(),
+        flagged_citation_keys=set(),
+        issue_ids=IssueIds(),
+        author_to_group={n["id"]: n["group"] for n in hop1_sccs_data["nodes"]},
+        manuscript_authors={
+            a for c in citations.values() if c.get("hop") == 0 for a in c["author"]
+        },
     )
 
     assert len(anomalies) == 1
@@ -336,13 +336,99 @@ def test_generate_scc_anomalies_collects_all_anchor_pages_and_keeps_primary_page
     assert [anchor["page"] for anchor in issue["anchors"]] == [3, 7]
 
 
-def test_sus_venues(test_paper_metadata):
-    with open(data_dir / "entity_keys.json", "r") as f:
-        entity_keys = json.load(f)
+def test_mark_cited_issues_sets_citation_and_author_flags():
+    citations = {
+        "citation-0": {"hop": 0, "author": ["me"]},
+        "citation-1": {"hop": 1, "author": ["a", "b"]},
+        "citation-2": {"hop": 1, "author": ["b", "c"]},
+        "citation-3": {"hop": 2, "author": ["d"]},
+    }
+    authors = [{"id": x} for x in ("me", "a", "b", "c", "d")]
+    anomalous = {
+        "identifiedIssue": [
+            {"id": "issue-1", "paper": ["citation-1"]},
+            {"id": "issue-2", "paper": ["citation-1", "citation-3"]},
+            {"id": "issue-3", "paper": []},  # e.g. a statistical issue
+        ]
+    }
 
-    citations, authors, venues = extract_info(entity_keys, test_paper_metadata)
-    export_data_suspicious, export_data_hop, scc_details = detect_suspicious_venues(
-        citations, venues
-    )
+    mark_cited_issues(citations, authors, anomalous)
 
-    print(export_data_suspicious, export_data_hop, scc_details)
+    assert {k: (c["id"], c["has_issue"]) for k, c in citations.items()} == {
+        "citation-0": ("citation-0", False),
+        "citation-1": ("citation-1", True),
+        "citation-2": ("citation-2", False),
+        "citation-3": ("citation-3", True),
+    }
+    # Only authors of flagged hop-1 references count.
+    assert [a["id"] for a in authors if a["has_issue"]] == ["a", "b"]
+
+
+def test_find_anomalies_issue_ids_are_unique_across_checks():
+    """Three low-relevance issues on citation-1, then a ring on citation-2.
+    The ring issue used to be numbered from the highest flagged *citation*
+    number (citation-1 -> issue-2), colliding with an existing issue."""
+    weak = {"text": "x", "page": 1, "relevance_score": 2, "assessment": "Weak."}
+    enriched = {
+        "1": {"citation_key": "citation-1", "reference_mentions": [weak] * 3},
+        "2": {
+            "citation_key": "citation-2",
+            "reference_mentions": [weak | {"relevance_score": 8}],
+        },
+        "3": {"citation_key": "citation-3", "reference_mentions": []},  # unreferenced
+    }
+    citations = {
+        "citation-0": {"hop": 0, "author": ["me"]},
+        "citation-1": {"hop": 1, "author": ["a"]},
+        "citation-2": {"hop": 1, "author": ["ring"]},
+        "citation-3": {"hop": 1, "author": ["b"]},
+    }
+    rings = {"ring": 1}
+    issue_ids = IssueIds()
+
+    issues = find_anomalies(enriched, rings, citations, issue_ids)["identifiedIssue"]
+    issues += generate_statistical_anomalies_stub(issue_ids)
+
+    assert [(i["id"], i["category"]["name"]) for i in issues] == [
+        ("issue-1", "lowRelevancy"),
+        ("issue-2", "lowRelevancy"),
+        ("issue-3", "lowRelevancy"),
+        ("issue-4", "citationRing"),
+        ("issue-5", "unreferenced"),
+        ("issue-6", "stat"),
+    ]
+
+
+def generate_statistical_anomalies_stub(issue_ids):
+    # Stands in for a later check sharing the same id sequence.
+    return [{"id": issue_ids.next(), "category": {"name": "stat"}}]
+
+
+def test_ring_flags_match_for_new_and_existing_issues():
+    """A reference with one ring author on the manuscript and one off it is
+    both a self-citation and a ring, whether or not it already has a
+    low-relevance issue."""
+    weak = {"text": "x", "page": 1, "relevance_score": 2, "assessment": "Weak."}
+    enriched = {
+        "1": {"citation_key": "citation-1", "reference_mentions": [weak]},
+        "2": {
+            "citation_key": "citation-2",
+            "reference_mentions": [weak | {"relevance_score": 8}],
+        },
+    }
+    both = ["me", "other"]
+    citations = {
+        "citation-0": {"hop": 0, "author": ["me"]},
+        "citation-1": {"hop": 1, "author": both},
+        "citation-2": {"hop": 1, "author": both},
+    }
+    rings = {"me": 1, "other": 1}
+
+    issues = find_anomalies(enriched, rings, citations)["identifiedIssue"]
+
+    assert [
+        (i["paper"], i["category"]["name"], i["category"]["options"]) for i in issues
+    ] == [
+        (["citation-1"], "lowRelevancy", {"citationRing": True, "selfCitation": True}),
+        (["citation-2"], "selfCitation", {"citationRing": True, "selfCitation": True}),
+    ]
