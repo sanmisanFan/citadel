@@ -46,8 +46,13 @@ def test_parse_assessment(reply, score, explanation):
 def test_score_reference_mentions_handles_missing_abstract_and_bad_replies(
     monkeypatch,
 ):
-    replies = iter(['{"score": 2, "explanation": "a"}', "not json"])
-    monkeypatch.setattr(gpt_relevance.llm, "chat", lambda client, **kw: next(replies))
+    # Mentions are scored concurrently, so reply by excerpt, not by call order.
+    def chat(client, messages, **kw):
+        if "\nx\n" in messages[0]["content"]:
+            return '{"score": 2, "explanation": "a"}'
+        return "not json"
+
+    monkeypatch.setattr(gpt_relevance.llm, "chat", chat)
 
     enriched = {
         1: {"abstract": "A", "reference_mentions": [{"text": "x", "page": 3}, "y"]},

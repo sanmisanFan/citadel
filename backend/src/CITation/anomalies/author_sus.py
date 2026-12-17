@@ -1,4 +1,8 @@
+import logging
+
 import networkx as nx
+
+logger = logging.getLogger(__name__)
 
 
 def find_citation_rings(edge_counts, citations):
@@ -45,7 +49,9 @@ def find_citation_rings(edge_counts, citations):
     for ring_id, scc in enumerate(suspicious_sccs, 1):
         if not scc & hop01_authors:
             continue
-        print(f"Suspicious SCC {ring_id} (hop-0/hop-1 author involved): {scc}")
+        logger.debug(
+            "Suspicious SCC %s (hop-0/hop-1 author involved): %s", ring_id, scc
+        )
         for author_id in scc:
             rings[author_id] = ring_id
     return rings

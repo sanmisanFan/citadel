@@ -1,6 +1,10 @@
 """Last-resort abstract lookup via the LLM."""
 
+import logging
+
 from .. import llm
+
+logger = logging.getLogger(__name__)
 
 
 def fetch_abstract(gpt_client, title: str, doi: str = None) -> str | None:
@@ -32,12 +36,12 @@ Do not include any other text, explanations, or formatting."""
         result = (result or "").strip()
 
         if result == "NOT_FOUND" or len(result) < 50:
-            print(f"DEBUG: GPT fallback could not find abstract for: {title}")
+            logger.debug("GPT fallback could not find abstract for: %s", title)
             return None
 
-        print(f"DEBUG: GPT fallback found abstract for: {title}")
+        logger.debug("GPT fallback found abstract for: %s", title)
         return result
 
     except Exception as e:
-        print(f"DEBUG: GPT fallback failed for {title}: {e}")
+        logger.debug("GPT fallback failed for %s: %s", title, e)
         return None

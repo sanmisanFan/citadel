@@ -1,6 +1,11 @@
 import json
+import logging
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from .. import llm
+
+logger = logging.getLogger(__name__)
+_scoring_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="citation-scoring")
 
 
 def assess_citation_relevance(ref_number, context_text, summary_text, client):
@@ -55,7 +60,7 @@ def _parse_assessment(reply, ref_number):
         score = data.get("score")
         explanation = str(data.get("explanation") or "").strip()
     except (json.JSONDecodeError, AttributeError):
-        print(f"Could not parse relevance reply for [{ref_number}]: {reply!r}")
+        logger.debug("Could not parse relevance reply for [%s]: %r", ref_number, reply)
         return {"score": None, "explanation": "Assessment could not be parsed."}
 
     # Accept 7 or "7", reject anything outside 0-10.
@@ -66,11 +71,24 @@ def _parse_assessment(reply, ref_number):
     if score is not None and not 0 <= score <= 10:
         score = None
     if score is None:
-        print(f"Invalid relevance score for [{ref_number}]: {reply!r}")
+        logger.debug("Invalid relevance score for [%s]: %r", ref_number, reply)
     return {"score": score, "explanation": explanation}
 
 
-def score_reference_mentions(enriched, client):
+def _score_mention(ref_number, text, summary_text, client):
+    """The score fields for one mention. Never raises: a failed call scores None."""
+    try:
+        result = assess_citation_relevance(ref_number, text, summary_text, client)
+        return {
+            "relevance_score": result["score"],
+            "assessment": result["explanation"],
+        }
+    except Exception as e:
+        logger.debug("Relevance assessment failed for reference %s: %s", ref_number, e)
+        return {"relevance_score": None, "assessment": "Assessment failed"}
+
+
+def score_reference_mentions(enriched, client, progress_fn=None):
     """Score how relevant each in-text mention of each reference is, in place.
 
     For every paper in ``enriched`` (a bibliography number -> paper dict), each
@@ -80,24 +98,16 @@ def score_reference_mentions(enriched, client):
     so the dicts in the pipeline's separate reference_mentions map stay as
     extracted, and keep their other fields (``occurrences``, ``page``, ...).
 
-    Returns the number of mentions sent to the LLM.
+    Mentions are scored concurrently. ``progress_fn`` is told as each finishes.
+    Returns the number of mentions judged; identical ones share an LLM call.
     """
-    assessed = 0
+    pending = {}  # (reference, excerpt, abstract) -> future
+    judged = []  # (scored mention, future)
     for ref, paper in enriched.items():
         ref_number = str(ref)
-        mentions = paper.get("reference_mentions") or []
-        if not mentions:
-            print(f"No reference_mentions found for [{ref_number}].")
-            continue
-
         summary_text = paper.get("abstract")
-        if summary_text:
-            print(f"Processing {len(mentions)} mentions for [{ref_number}]...")
-        else:
-            print(f"Skipping [{ref_number}]: No abstract available.")
-
         scored = []
-        for idx, mention in enumerate(mentions, 1):
+        for mention in paper.get("reference_mentions") or []:
             # Older parsers gave bare strings instead of {text, page, ...}.
             mention = (
                 dict(mention)
@@ -105,24 +115,29 @@ def score_reference_mentions(enriched, client):
                 else {"text": mention, "page": 1}
             )
             mention.setdefault("page", 1)
+            scored.append(mention)
 
             if not summary_text:
                 mention["relevance_score"] = None
                 mention["assessment"] = "No assessment available"
-            else:
-                print(f"  Assessing mention {idx}/{len(mentions)}...")
-                assessed += 1
-                try:
-                    result = assess_citation_relevance(
-                        ref_number, mention.get("text", ""), summary_text, client
-                    )
-                    mention["relevance_score"] = result["score"]
-                    mention["assessment"] = result["explanation"]
-                except Exception as e:
-                    print(f"Error processing mention {idx}: {e}")
-                    mention["relevance_score"] = None
-                    mention["assessment"] = "Assessment failed"
-            scored.append(mention)
-        paper["reference_mentions"] = scored
+                continue
 
-    return assessed
+            # The same excerpt can occur on different pages. Share the request.
+            text = mention.get("text", "")
+            key = (ref_number, text, summary_text)
+            if key not in pending:
+                pending[key] = _scoring_pool.submit(
+                    _score_mention, ref_number, text, summary_text, client
+                )
+            judged.append((mention, pending[key]))
+        if scored:
+            paper["reference_mentions"] = scored
+
+    if progress_fn:
+        total = len(pending)
+        for completed, _ in enumerate(as_completed(pending.values()), 1):
+            progress_fn("progress", f"Checked {completed} of {total} citation contexts.")
+
+    for mention, future in judged:
+        mention.update(future.result())
+    return len(judged)

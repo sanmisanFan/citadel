@@ -10,7 +10,23 @@ from CITation import cache, llm
 def isolated_cache(tmp_path, monkeypatch):
     monkeypatch.setattr(cache, "CACHE_DIR", tmp_path)
     monkeypatch.setattr(cache, "ENABLED", True)
+    monkeypatch.setattr(cache, "_throttles", {})
     cache.reset_stats()
+
+
+@pytest.fixture
+def http_clock(monkeypatch):
+    clock = SimpleNamespace(now=0.0)
+
+    def sleep(seconds):
+        clock.now += seconds
+
+    monkeypatch.setattr(cache, "time", SimpleNamespace(
+        monotonic=lambda: clock.now,
+        sleep=sleep,
+        time=lambda: 1_700_000_000 + clock.now,
+    ))
+    return clock
 
 
 class FakeHTTP:
@@ -118,7 +134,7 @@ def test_llm_chat_caches_replies_but_not_empty_ones(monkeypatch):
     assert len(calls) == 3
 
 
-def test_s2_batch_caches_per_paper_across_batches(monkeypatch):
+def test_s2_batch_caches_per_paper_across_batches(monkeypatch, http_clock):
     from CITation.data.semantic_scholar import SemanticScholarClient
 
     monkeypatch.setenv("S2_API_KEY", "test")
@@ -144,6 +160,100 @@ def test_s2_batch_caches_per_paper_across_batches(monkeypatch):
     assert len(http.calls) == 2
     s2.get_papers(["a"], "title,year")
     assert len(http.calls) == 3
+    assert http_clock.now == 2
+
+
+def test_s2_title_and_detail_requests_share_throttle_and_use_cache(monkeypatch, http_clock):
+    from CITation.data.semantic_scholar import SemanticScholarClient
+
+    monkeypatch.setenv("S2_API_KEY", "test")
+    network_times = []
+
+    def send(method, url, **kwargs):
+        network_times.append(http_clock.now)
+        body = {"data": [{"paperId": "a"}]} if url.endswith("/match") else {"paperId": "a"}
+        return SimpleNamespace(status_code=200, text=json.dumps(body), headers={})
+
+    monkeypatch.setattr(cache.requests, "request", send)
+    assert SemanticScholarClient().search_title("Example") == "a"
+    assert SemanticScholarClient().get_paper("a")["paperId"] == "a"
+    assert SemanticScholarClient().search_title("Example") == "a"
+    assert network_times == [0, 1]
+
+
+@pytest.mark.parametrize(("retry_after", "wait"), [
+    ({}, 2),
+    ({"retry-after": "5"}, 5),
+    ({"Retry-After": "Tue, 14 Nov 2023 22:13:25 GMT"}, 5),
+])
+def test_s2_title_search_retries_rate_limits_and_caches_404(monkeypatch, http_clock, retry_after, wait):
+    from CITation.data.semantic_scholar import SemanticScholarClient
+
+    monkeypatch.setenv("S2_API_KEY", "test")
+    statuses = iter([429, 200, 404])
+    network_times = []
+
+    def send(*args, **kwargs):
+        network_times.append(http_clock.now)
+        return SimpleNamespace(
+            status_code=next(statuses),
+            text='{"data": [{"paperId": "a"}]}',
+            headers=retry_after,
+        )
+
+    monkeypatch.setattr(cache.requests, "request", send)
+    s2 = SemanticScholarClient()
+    assert s2.search_title("Found") == "a"
+    assert not s2.rate_limited
+    assert s2.search_title("Missing") is None
+    assert s2.search_title("Missing") is None
+    assert network_times == [0, wait, wait + 1]
+
+
+def test_s2_long_cooldown_keeps_cached_batch_results(monkeypatch, http_clock):
+    from CITation.data.semantic_scholar import SemanticScholarClient
+
+    monkeypatch.setenv("S2_API_KEY", "test")
+    statuses = iter([200, 429, 200])
+    network_times = []
+
+    def send(*args, data, **kwargs):
+        network_times.append(http_clock.now)
+        return SimpleNamespace(
+            status_code=next(statuses),
+            text=json.dumps([{"paperId": pid} for pid in json.loads(data)["ids"]]),
+            headers={"Retry-After": "60"},
+        )
+
+    monkeypatch.setattr(cache.requests, "request", send)
+    s2 = SemanticScholarClient()
+    assert s2.get_papers(["cached"], "title") == [{"paperId": "cached"}]
+    assert s2.get_papers(["cached", "uncached"], "title") == [{"paperId": "cached"}, None]
+    assert s2.rate_limited
+    assert SemanticScholarClient().search_title("A different request") is None
+    assert network_times == [0, 1]
+
+    http_clock.now = 61
+    assert s2.get_papers(["uncached"], "title") == [{"paperId": "uncached"}]
+    assert network_times == [0, 1, 61]
+
+
+def test_s2_repeated_429s_pause_uncached_requests(monkeypatch, http_clock):
+    from CITation.data.semantic_scholar import SemanticScholarClient
+
+    monkeypatch.setenv("S2_API_KEY", "test")
+    network_times = []
+
+    def send(*args, **kwargs):
+        network_times.append(http_clock.now)
+        return SimpleNamespace(status_code=429, text="", headers={})
+
+    monkeypatch.setattr(cache.requests, "request", send)
+    assert SemanticScholarClient().get_paper("a") is None
+    s2 = SemanticScholarClient()
+    assert s2.search_title("Example") is None
+    assert s2.rate_limited
+    assert network_times == [0, 2, 6]
 
 
 def test_secret_params_are_sent_but_not_part_of_the_key(monkeypatch):

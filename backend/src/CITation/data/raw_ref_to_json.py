@@ -1,11 +1,15 @@
+import logging
+import uuid
+from typing import Literal
+
 from .datatypes import PaperMetadata
 from .normalize import normalize_doi, normalize_name, normalize_orcid
 from .gpt_abstract import fetch_abstract
 from .openalex import OpenAlexClient, work_abstract, work_authors, work_refs, work_venue
 from .semantic_scholar import SemanticScholarClient
 from . import openalex
-from typing import Literal
-import uuid
+
+logger = logging.getLogger(__name__)
 
 # TODO: Make agnostic to LLM choice
 # also, is using an LLM really the best way to do this?
@@ -42,10 +46,10 @@ def _source_str(author_names, title, venue, year):
     return f"{authors.rstrip('.')}. " + ", ".join(str(x) for x in parts if x) + "."
 
 
-# warns the user that the references for the paper cannot be extracted
+# Records the papers whose outbound references could not be retrieved.
 # TODO: ask user for location on disk or skip missing reference.
-def missing_reference_callback_debug(x):
-    print(f"References for paper {x} cannot be extracted. Missing PDF.")
+def missing_reference_callback_debug(paper):
+    logger.debug("No outbound references available for %r.", paper.get("title"))
 
 
 class PaperProcessor:
@@ -60,7 +64,7 @@ class PaperProcessor:
         self.request_delay = request_delay
         self.missing_ref_callback = missing_ref_callback
         self.gpt_client = gpt_client
-        self.s2 = SemanticScholarClient(request_delay)
+        self.s2 = SemanticScholarClient(request_delay, max_retries)
         self.openalex = OpenAlexClient(request_delay)
 
         self.orcid_to_author = {}
@@ -160,24 +164,28 @@ class PaperProcessor:
         return keys
 
     # process papers leads here, start of the processing
-    def enrich_paper_data(self, parsed_data):
-        print("DEBUG: Starting enrichment of GPT parsed data")
+    def enrich_paper_data(self, parsed_data, progress_fn=None):
+        logger.debug("Starting enrichment of GPT parsed data")
         enriched = []
 
         # First, batch lookup papers by DOI/arXiv ID on Semantic Scholar
         batch_results = self.s2.lookup_by_identifiers(parsed_data)
-        print(f"DEBUG: S2 batch lookup returned {len(batch_results)} results")
+        logger.debug("S2 batch lookup returned %s results", len(batch_results))
 
         # Also batch lookup on OpenAlex by DOI for papers that may need it
         openalex_batch_results = self.openalex.lookup_by_dois(parsed_data)
-        print(
-            f"DEBUG: OpenAlex batch lookup returned {len(openalex_batch_results)} results"
+        logger.debug(
+            "OpenAlex batch lookup returned %s results", len(openalex_batch_results)
         )
 
         for i, paper in enumerate(parsed_data, 1):
+            if progress_fn:
+                progress_fn(
+                    "progress", f"Looking up reference {i} of {len(parsed_data)}."
+                )
             title = paper.get("title")
             if not title:
-                print(f"DEBUG: Paper {i} has no title. Skipping enrichment.")
+                logger.debug("Paper %s has no title. Skipping enrichment.", i)
                 continue
 
             # Check if we already have S2 data from batch lookup
@@ -186,20 +194,22 @@ class PaperProcessor:
 
             # Fall back to title search if batch lookup didn't find it
             if s2_data:
-                print(f"DEBUG: Paper {i} found via batch DOI/arXiv lookup")
+                logger.debug("Paper %s found via batch DOI/arXiv lookup", i)
             else:
-                print(
-                    f"DEBUG: Searching Semantic Scholar for paper {i} with title: {title}"
+                logger.debug(
+                    "Searching Semantic Scholar for paper %s with title: %s", i, title
                 )
                 # this gets the paper id from semantic scholar, but we need to hit their API again for the rest of the metadata.
                 paper_id = self.s2.search_title(title)
 
                 if paper_id:
-                    print(f"DEBUG: Found paper ID {paper_id} for paper {i}")
-                    s2_data = self.retry_api_call(self.s2.get_paper, paper_id)
+                    logger.debug("Found paper ID %s for paper %s", paper_id, i)
+                    s2_data = self.s2.get_paper(paper_id)
                 else:
-                    print(
-                        f"DEBUG: No paper found in Semantic Scholar for paper {i} with title: {title}"
+                    logger.debug(
+                        "No paper found in Semantic Scholar for paper %s with title: %s",
+                        i,
+                        title,
                     )
 
             # Use OpenAlex when S2 found nothing, has no references, or lacks ORCIDs.
@@ -217,7 +227,7 @@ class PaperProcessor:
                     ref_id
                 ) or self.openalex.search_title(title)
             if not (s2_data or openalex_data):
-                print(f"DEBUG: No data found for paper {i} on S2 or OpenAlex.")
+                logger.debug("No data found for paper %s on S2 or OpenAlex.", i)
             enriched.append(self._merge_data(paper, s2_data, openalex_data))
         return enriched
 
@@ -426,18 +436,27 @@ class PaperProcessor:
             if result:
                 return result
             attempts += 1
-            print(f"DEBUG: Retry attempt {attempts} for API call with args: {args}")
+            logger.debug("Retry attempt %s for API call with args: %s", attempts, args)
             # No sleep here: cache.request already spaces out real network calls
             # per host (request_delay), and cached answers need no wait.
         return None
 
     # start here
-    def process_papers(self, parsed, ref_mentions, manuscript: PaperMetadata):
-        print("DEBUG: Enriching data...")
-        enriched = self.enrich_paper_data(parsed)
+    def process_papers(
+        self, parsed, ref_mentions, manuscript: PaperMetadata, progress_fn=None
+    ):
+        logger.debug("Enriching data...")
+        enriched = self.enrich_paper_data(parsed, progress_fn)
 
         # process second hops here
-        for paper in enriched:
+        if progress_fn and enriched:
+            progress_fn("info", "Tracing references cited by these papers…")
+        for i, paper in enumerate(enriched, 1):
+            if progress_fn:
+                progress_fn(
+                    "progress",
+                    f"Tracing citations for reference {i} of {len(enriched)}.",
+                )
             ref_id = paper.get("ref_id")
             if ref_id and ref_id in ref_mentions:
                 paper["reference_mentions"] = ref_mentions[ref_id]
@@ -446,7 +465,18 @@ class PaperProcessor:
             enriched_refs = self.process_second_hops(paper)
             paper["enriched_references"] = enriched_refs
 
-        print("DEBUG: Assigning entity keys...")
+        if progress_fn:
+            if self.s2.rate_limited:
+                progress_fn(
+                    "warning",
+                    "Semantic Scholar rate limited this analysis. Some citation data may be missing.",
+                )
+            if self.openalex.unavailable:
+                progress_fn(
+                    "warning", "OpenAlex lookups were limited for this analysis."
+                )
+
+        logger.debug("Assigning entity keys...")
         return self.assign_entity_keys(enriched, manuscript)
 
     def process_second_hops(self, paper):
@@ -480,17 +510,20 @@ class PaperProcessor:
                         merged = self._merge_data(openalex=d, hop=2)
                         enriched_refs.append(merged)
                 else:
-                    print(
-                        f"DEBUG: OpenAlex failed for {len(chunk)} references of {title!r}, skipping them."
+                    logger.debug(
+                        "OpenAlex failed for %s references of %r, skipping them.",
+                        len(chunk),
+                        title,
                     )
 
         if ref_source == "s2":
-            # TODO: retry_api_call needs to be patched for when it 404s
-            details = self.retry_api_call(self.s2.get_references, refs)
+            details = self.s2.get_references(refs)
             if details:
-                for d in details:
+                for d in filter(None, details):
                     merged = self._merge_data(s2=d, hop=2)
                     enriched_refs.append(merged)
             else:
-                print(f"DEBUG: Semantic Scholar failed for {refs}, skipping reference.")
+                logger.debug(
+                    "Semantic Scholar failed for %s, skipping reference.", refs
+                )
         return enriched_refs

@@ -2,6 +2,7 @@ import re
 import pytest
 import json
 from pathlib import Path
+from threading import Event
 
 from CITation.anomalies import gpt_relevance
 from CITation.anomalies.gpt_relevance import (
@@ -35,6 +36,56 @@ def test_citation_relevance(sample_enriched, gpt_client):
 
     with open(data_dir / "updated_enriched.json", "w") as f:
         json.dump(sample_enriched, f)
+
+
+def test_citation_scoring_reports_completion_while_an_earlier_context_is_running(monkeypatch):
+    release_first_context = Event()
+    calls = []
+    updates = []
+
+    def assess(ref_number, text, summary, client):
+        calls.append(text)
+        if text == "repeated context":
+            assert release_first_context.wait(5), "No progress from another context"
+        if text == "failed context":
+            raise ValueError("Could not score context")
+        return {"score": 5, "explanation": "Relevant."}
+
+    def progress(kind, message):
+        updates.append((kind, message))
+        release_first_context.set()
+
+    monkeypatch.setattr(gpt_relevance, "assess_citation_relevance", assess)
+    enriched = {
+        "1": {
+            "abstract": "A paper about citations.",
+            "reference_mentions": [
+                {"text": "repeated context", "page": 2},
+                "failed context",
+                {"text": "repeated context", "page": 4},
+            ],
+        },
+        "2": {"reference_mentions": ["missing abstract context"]},
+    }
+    assessed = score_reference_mentions(enriched, client=None, progress_fn=progress)
+
+    assert assessed == 3
+    assert sorted(calls) == ["failed context", "repeated context"]
+    assert updates == [
+        ("progress", "Checked 1 of 2 citation contexts."),
+        ("progress", "Checked 2 of 2 citation contexts."),
+    ]
+    relevant = {"relevance_score": 5, "assessment": "Relevant."}
+    assert enriched["1"]["reference_mentions"] == [
+        {"text": "repeated context", "page": 2, **relevant},
+        {
+            "text": "failed context",
+            "page": 1,
+            "relevance_score": None,
+            "assessment": "Assessment failed",
+        },
+        {"text": "repeated context", "page": 4, **relevant},
+    ]
 
 
 def test_sus_authors():

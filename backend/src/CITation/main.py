@@ -1,3 +1,11 @@
+import asyncio
+import json
+import logging
+import os
+import sys
+from pathlib import Path
+from time import monotonic, time
+
 from fastapi import (
     FastAPI,
     HTTPException,
@@ -14,9 +22,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from .data.utils import pdf_to_md_cascading, pdf_first_pages_text
 from .data.raw_ref_to_json import PaperProcessor
 from .data.process_references import process_markdown_string, parse_references
-from .anomalies.gpt_relevance import (
-    score_reference_mentions,
-)
+from .anomalies.gpt_relevance import score_reference_mentions
 from .anomalies.author_sus import find_citation_rings
 from .anomalies.detect_anomalies import find_anomalies, mark_cited_issues
 from .anomalies.stat_check import generate_statistical_anomalies
@@ -34,12 +40,7 @@ from .data.grobid import (
 )
 from . import cache, llm
 
-import os
-import sys
-import asyncio
-import json
-from pathlib import Path
-from time import time
+logger = logging.getLogger(__name__)
 
 # =============================================================================
 # DEBUGGING: Output directory for debug files
@@ -78,10 +79,6 @@ class PipelineTracker:
         }
 
 
-# DEBUGGING: Global tracker instance
-pipeline_tracker = None
-
-
 # =============================================================================
 # DEBUGGING: Save all pipeline outputs to JSON files for inspection
 # =============================================================================
@@ -95,6 +92,7 @@ def save_debug_outputs(
     reference_mentions,
     tracker_summary=None,
     md_text=None,
+    formula_coords=None,
 ):
     """DEBUGGING: Save all pipeline outputs to JSON files for debugging."""
     DEBUG_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -103,13 +101,9 @@ def save_debug_outputs(
     if md_text is not None:
         with open(md_filepath, "w", encoding="utf-8") as f:
             f.write(md_text)
-        print(f"DEBUG: Saved {md_filepath}")
-    elif md_filepath.exists():
+    else:
         # Avoid leaving stale markdown from a previous run masquerading as current.
-        md_filepath.unlink()
-        print(
-            f"DEBUG: Removed stale {md_filepath} (no md_text this run, e.g. grobid path)"
-        )
+        md_filepath.unlink(missing_ok=True)
 
     outputs = {
         "enriched_papers.json": enriched_papers,
@@ -126,14 +120,14 @@ def save_debug_outputs(
     # DEBUGGING: Add pipeline tracking summary if available
     if tracker_summary:
         outputs["pipeline_summary.json"] = tracker_summary
+    if formula_coords:
+        outputs["formula_coords.json"] = formula_coords
 
     for filename, data in outputs.items():
         filepath = DEBUG_OUTPUT_DIR / filename
         with open(filepath, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2, ensure_ascii=False)
-        print(f"DEBUG: Saved {filepath}")
-
-    print(f"DEBUG: All outputs saved to {DEBUG_OUTPUT_DIR}/")
+    logger.debug("Saved pipeline outputs to %s", DEBUG_OUTPUT_DIR)
 
 
 def extract_references_grobid_with_fallback(
@@ -160,7 +154,7 @@ def extract_references_grobid_with_fallback(
     fulltext_tei = None
 
     if use_grobid:
-        progress_fn("info", "Extracting references with grobid...")
+        progress_fn("info", "Extracting the bibliography and in-text citations…")
         try:
             # Run the fulltext call first so we can harvest a xml:id → PDF
             # label map from the in-text <ref> markers, then feed it into
@@ -175,54 +169,61 @@ def extract_references_grobid_with_fallback(
             label_map = (
                 extract_target_to_label_map(fulltext_tei) if fulltext_tei else {}
             )
-            parsed_refs, raw_refs = extract_references_with_grobid(
+            parsed_refs, _ = extract_references_with_grobid(
                 pdf_content, label_map=label_map
             )
             if parsed_refs:
-                print(f"DEBUG: Grobid extracted {len(parsed_refs)} references")
-
                 # If grobid didn't get good citation context, fall back to markdown parsing
                 if not reference_mentions:
-                    print(
-                        "DEBUG: Grobid citation mentions empty, using markdown fallback"
-                    )
                     progress_fn(
-                        "info", "Converting PDF to markdown for citation mentions..."
+                        "info", "Searching the PDF text for citation contexts…"
                     )
                     md_text = pdf_to_md_cascading(pdf_content)
                     reference_mentions, _ = process_markdown_string(md_text)
 
                 return parsed_refs, reference_mentions, md_text, fulltext_tei
             else:
-                print(
-                    "DEBUG: Grobid returned no references, falling back to markdown+GPT"
+                progress_fn(
+                    "warning", "The primary extractor found no bibliography entries. Trying an alternate method."
                 )
-        except Exception as e:
-            print(f"DEBUG: Grobid failed: {e}, falling back to markdown+GPT")
+        except Exception:
+            logger.debug("Primary reference extraction failed", exc_info=True)
+            progress_fn(
+                "warning", "The primary reference extractor failed. Trying an alternate method."
+            )
 
     # Fallback: markdown parsing + GPT
-    progress_fn("info", "Converting PDF to markdown...")
+    if not use_grobid:
+        progress_fn("warning", "The primary reference extractor is unavailable. Using PDF text instead.")
+    progress_fn("info", "Reading the PDF text…")
     md_text = pdf_to_md_cascading(pdf_content)
 
-    progress_fn("info", "Extracting references from markdown...")
+    progress_fn("info", "Finding bibliography entries and in-text citations…")
     reference_mentions, raw_references = process_markdown_string(md_text)
 
-    progress_fn("info", "Parsing references with GPT...")
-    parsed_refs = parse_references(gpt_client, raw_references)
+    if raw_references:
+        progress_fn("info", "Parsing bibliography entries…")
+    parsed_refs = parse_references(gpt_client, raw_references, progress_fn)
+    if len(parsed_refs) < len(raw_references):
+        progress_fn(
+            "warning",
+            f"Parsed {len(parsed_refs)} of {len(raw_references)} bibliography entries from the PDF text.",
+        )
 
     return parsed_refs, reference_mentions, md_text, fulltext_tei
 
 
 if not llm.has_token():
-    print(f"ERROR: ${llm.TOKEN_ENV} not set!")
+    logger.error("Required environment variable %s is not set", llm.TOKEN_ENV)
     sys.exit(1)
 
 app = FastAPI()
+frontend_port = int(os.getenv("FRONTEND_PORT", "13001"))
 
 # Add CORS middleware for frontend API calls
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
+    allow_origins=[f"http://localhost:{frontend_port}", f"http://127.0.0.1:{frontend_port}"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -237,31 +238,9 @@ async def process_pdf_ws(ws: WebSocket):
         file_metadata = await ws.receive_json()
         contents = await ws.receive_bytes()
 
-        # debugging: track API calls and timing
-        global pipeline_tracker
-        pipeline_tracker = PipelineTracker()
-        cache.reset_stats()
-
-        progress_q: asyncio.Queue = asyncio.Queue()
-
-        def progress(msg_type: str, msg: str, data: dict | None = None):
-            progress_q.put_nowait({"type": msg_type, "msg": msg, "data": data})
-
-        async def sender():
-            while True:
-                event = await progress_q.get()
-                await ws.send_json(event)
-                await asyncio.sleep(0)
-                if event["type"] == "end":
-                    break
-
-        sender_task = asyncio.create_task(sender())
-        # TODO: could we ask the user where the references are?
         if file_metadata["mime_type"] != "application/pdf":
             raise WebSocketException(code=1003, reason="Only PDF files are allowed.")
 
-        # TODO: eventually make this a wrapper for other LLMs and expose functions
-        # for each type of call the pipeline makes
         missing_key = None
         if not llm.has_token():
             missing_key = llm.TOKEN_ENV
@@ -275,152 +254,210 @@ async def process_pdf_ws(ws: WebSocket):
                     "data": None,
                 }
             )
-            raise WebSocketException(
-                code=1011, reason=f"Backend missing {missing_key}."
-            )
+            await ws.close(code=1011)
+            return
 
-        gpt_client = llm.make_client()
+        updates = asyncio.Queue()
+        loop = asyncio.get_running_loop()
+        active = True
+        last_update = float("-inf")
 
-        # Try grobid first, fall back to markdown+GPT
-        # Markdown is only created if needed (grobid fallback); pdf_to_md_cascading
-        # prefers olmocr and falls back to pymupdf4llm.
-        t0 = time()
-        parsed, reference_mentions, md_text, fulltext_tei = await asyncio.to_thread(
-            extract_references_grobid_with_fallback,
-            contents,
-            gpt_client,
-            progress,
-        )
-        pipeline_tracker.record(
-            "reference_extraction",
-            time() - t0,
-            {"refs": len(parsed), "mentions": len(reference_mentions)},
-        )
+        def progress(msg_type: str, msg: str):
+            nonlocal last_update
+            if not active:
+                return
 
-        progress("info", "Processing papers...")
+            now = monotonic()
+            if msg_type == "info":
+                last_update = float("-inf")
+            elif msg_type == "progress":
+                if now - last_update < 0.2:
+                    return
+                last_update = now
 
-        # Enrich parsed references with Semantic Scholar / OpenAlex metadata
-        processor = PaperProcessor(gpt_client=gpt_client)
+            # Worker threads must wake the event loop when enqueueing updates.
+            event = {"type": msg_type, "msg": msg, "data": None}
+            loop.call_soon_threadsafe(updates.put_nowait, event)
 
-        t0 = time()
-        enriched, entities = await asyncio.to_thread(
-            processor.process_papers, parsed, reference_mentions, paper_metadata
-        )
-        citations = entities["citations"]
-        authors = entities["authors"]
-        venues = entities["venues"]
-        pipeline_tracker.record(
-            "enrichment_s2_openalex", time() - t0, {"papers": len(enriched)}
-        )
+        async def run_analysis():
+            try:
+                results = await analyze_pdf(paper_metadata, contents, progress)
+            except Exception:
+                logger.exception("Paper analysis failed")
+                progress("error", "Analysis failed. Please try again.")
+            else:
+                # Keep the result behind any updates already scheduled.
+                loop.call_soon(updates.put_nowait, {"type": "end", "results": results})
 
-        progress("info", "Running relevance assessment...")
-
-        t0 = time()
-        assessed = await asyncio.to_thread(
-            score_reference_mentions, enriched, gpt_client
-        )
-        pipeline_tracker.record(
-            "relevance_assessment_gpt", time() - t0, {"mentions": assessed}
-        )
-
-        progress("info", "Building graphs...")
-
-        t0 = time()
-        edge_counts = await asyncio.to_thread(author_citation_counts, citations)
-        author_rings = await asyncio.to_thread(
-            find_citation_rings, edge_counts, citations
-        )
-
-        # One id sequence for every check, so issue ids are unique.
-        issue_ids = IssueIds()
-        anomalous_data = await asyncio.to_thread(
-            find_anomalies, enriched, author_rings, citations, issue_ids
-        )
-
-        ag = build_author_graph(edge_counts, citations)
-
-        # Run statistical validation using plain text extracted from PDF
-        progress("info", "Checking statistical tests...")
-
-        # Extract formula coordinates from GROBID for precise highlighting
-        DEBUG_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-        formula_coords = None
-        if fulltext_tei:
-            formula_coords = parse_formula_coordinates(fulltext_tei)
-            print(
-                f"DEBUG: Found {len(formula_coords) if formula_coords else 0} formula coordinates from GROBID"
-            )
-            # Save formula coords for debugging
-            if formula_coords:
-                formula_coords_path = DEBUG_OUTPUT_DIR / "formula_coords.json"
-                with open(formula_coords_path, "w", encoding="utf-8") as f:
-                    json.dump(formula_coords, f, indent=2)
-                print(f"DEBUG: Saved formula coords to {formula_coords_path}")
-        else:
-            print("DEBUG: GROBID not available, skipping formula coordinate extraction")
-
-        stat_anomalies = await asyncio.to_thread(
-            generate_statistical_anomalies,
-            contents,
-            issue_ids,
-            0.01,
-            formula_coords,
-        )
-        anomalous_data["identifiedIssue"].extend(stat_anomalies)
-        print(f"DEBUG: Found {len(stat_anomalies)} statistical anomalies")
-
-        # updates citations in place and adds bbox coords of anamolies in pdf
-        mark_cited_issues(citations, authors, anomalous_data)
-
-        pipeline_tracker.record(
-            "build_graphs_and_anomalies",
-            time() - t0,
-            {"anomalies": len(anomalous_data.get("identifiedIssue", []))},
-        )
-
-        cache_stats = cache.stats()
-        pipeline_tracker.record("cache", 0, cache_stats)
-        print(
-            "Cache: "
-            + (
-                ", ".join(
-                    f"{ns} {c['hits']}/{c['hits'] + c['misses']} hits"
-                    for ns, c in cache_stats.items()
-                )
-                or ("no lookups" if cache.ENABLED else "disabled")
-            )
-        )
-
-        # debugging: save debug outputs including pipeline summary
-        await asyncio.to_thread(
-            save_debug_outputs,
-            enriched,
-            citations,
-            authors,
-            venues,
-            anomalous_data,
-            ag,
-            reference_mentions,
-            pipeline_tracker.get_summary(),
-            md_text,
-        )
-
-        await progress_q.put(
-            {
-                "type": "end",
-                "results": {
-                    "authors": authors,
-                    "venues": venues,
-                    "citations": list(citations.values()),
-                    "anomalous": anomalous_data,
-                    "authorGraph": ag,
-                },
-            }
-        )
-        await sender_task
-
+        analysis = asyncio.create_task(run_analysis())
+        try:
+            while True:
+                event = await updates.get()
+                await ws.send_json(event)
+                if event["type"] in ("end", "error"):
+                    await ws.close(code=1000 if event["type"] == "end" else 1011)
+                    break
+        finally:
+            active = False
+            analysis.cancel()
+            await asyncio.gather(analysis, return_exceptions=True)
     except WebSocketDisconnect:
-        print("Disconnected.")
+        logger.debug("Analysis WebSocket disconnected")
+
+
+async def analyze_pdf(paper_metadata, contents, progress):
+    pipeline_tracker = PipelineTracker()
+    cache.reset_stats()
+    progress("info", "Opening the manuscript…")
+    gpt_client = llm.make_client()
+
+    # Try grobid first, fall back to markdown+GPT
+    # Markdown is only created if needed (grobid fallback); pdf_to_md_cascading
+    # prefers olmocr and falls back to pymupdf4llm.
+    t0 = time()
+    parsed, reference_mentions, md_text, fulltext_tei = await asyncio.to_thread(
+        extract_references_grobid_with_fallback,
+        contents,
+        gpt_client,
+        progress,
+    )
+    context_count = sum(len(mentions) for mentions in reference_mentions.values())
+    pipeline_tracker.record(
+        "reference_extraction",
+        time() - t0,
+        {"refs": len(parsed), "mentions": len(reference_mentions)},
+    )
+    progress(
+        "summary" if parsed and context_count else "warning",
+        f"Extracted {len(parsed)} bibliography entries and found {context_count} in-text citation contexts.",
+    )
+
+    progress("info", "Looking up cited papers in Semantic Scholar and OpenAlex…")
+
+    # Enrich parsed references with Semantic Scholar / OpenAlex metadata
+    processor = PaperProcessor(gpt_client=gpt_client)
+
+    t0 = time()
+    enriched, entities = await asyncio.to_thread(
+        processor.process_papers, parsed, reference_mentions, paper_metadata, progress
+    )
+    citations = entities["citations"]
+    authors = entities["authors"]
+    venues = entities["venues"]
+    pipeline_tracker.record(
+        "enrichment_s2_openalex", time() - t0, {"papers": len(enriched)}
+    )
+    if parsed:
+        matched = sum(not paper.get("could_not_find") for paper in enriched.values())
+        progress(
+            "summary" if matched == len(parsed) else "warning",
+            f"Found database metadata for {matched} of {len(parsed)} bibliography entries.",
+        )
+    if enriched:
+        missing_abstracts = sum(not paper.get("abstract") for paper in enriched.values())
+        if missing_abstracts:
+            progress(
+                "warning",
+                f"{missing_abstracts} of {len(enriched)} cited papers are missing abstracts needed for relevance checks.",
+            )
+        with_outbound_citations = sum(
+            bool(paper.get("enriched_references")) for paper in enriched.values()
+        )
+        progress(
+            "summary",
+            f"Retrieved outbound citations for {with_outbound_citations} of {len(enriched)} cited papers.",
+        )
+
+    progress("info", "Assessing citation relevance…")
+
+    t0 = time()
+    assessed = await asyncio.to_thread(
+        score_reference_mentions, enriched, gpt_client, progress
+    )
+    pipeline_tracker.record(
+        "relevance_assessment_gpt", time() - t0, {"mentions": assessed}
+    )
+    if context_count:
+        scored = sum(
+            mention.get("relevance_score") is not None
+            for paper in enriched.values()
+            for mention in paper.get("reference_mentions") or []
+        )
+        progress(
+            "summary" if scored == context_count else "warning",
+            f"Scored {scored} of {context_count} in-text citation contexts for relevance.",
+        )
+
+    progress("info", "Building citation graphs and checking for unusual patterns…")
+
+    t0 = time()
+    edge_counts = await asyncio.to_thread(author_citation_counts, citations)
+    author_rings = await asyncio.to_thread(find_citation_rings, edge_counts, citations)
+
+    # One id sequence for every check, so issue ids are unique.
+    issue_ids = IssueIds()
+    anomalous_data = await asyncio.to_thread(
+        find_anomalies, enriched, author_rings, citations, issue_ids
+    )
+
+    ag = await asyncio.to_thread(build_author_graph, edge_counts, citations)
+
+    # Run statistical validation using plain text extracted from PDF, with
+    # GROBID's formula coordinates (if any) for precise highlighting.
+    progress("info", "Checking reported statistical tests…")
+    formula_coords = None
+    if fulltext_tei:
+        formula_coords = await asyncio.to_thread(
+            parse_formula_coordinates, fulltext_tei
+        )
+
+    stat_anomalies = await asyncio.to_thread(
+        generate_statistical_anomalies,
+        contents,
+        issue_ids,
+        0.01,
+        formula_coords,
+        progress,
+    )
+    anomalous_data["identifiedIssue"].extend(stat_anomalies)
+    progress("info", "Preparing the analysis results…")
+
+    # Flags citations and authors in place. Where each issue is in the PDF lives
+    # on the issue's own anchors.
+    mark_cited_issues(citations, authors, anomalous_data)
+
+    pipeline_tracker.record(
+        "build_graphs_and_anomalies",
+        time() - t0,
+        {"anomalies": len(anomalous_data.get("identifiedIssue", []))},
+    )
+
+    cache_stats = cache.stats()
+    pipeline_tracker.record("cache", 0, cache_stats)
+    logger.debug("Cache statistics: %s", cache_stats)
+
+    # debugging: save debug outputs including pipeline summary
+    await asyncio.to_thread(
+        save_debug_outputs,
+        enriched,
+        citations,
+        authors,
+        venues,
+        anomalous_data,
+        ag,
+        reference_mentions,
+        tracker_summary=pipeline_tracker.get_summary(),
+        md_text=md_text,
+        formula_coords=formula_coords,
+    )
+
+    return {
+        "authors": authors,
+        "venues": venues,
+        "citations": list(citations.values()),
+        "anomalous": anomalous_data,
+        "authorGraph": ag,
+    }
 
 
 def _extract_metadata_with_gpt(gpt_client, first_page_text: str) -> dict:
@@ -475,7 +512,7 @@ async def extract_paper_metadata(file: UploadFile = File(...)):
             _extract_metadata_with_gpt, gpt_client, first_page_text
         )
     except Exception as e:
-        print(f"DEBUG: metadata extraction failed: {e}")
+        logger.debug("metadata extraction failed: %s", e)
         raise HTTPException(status_code=502, detail="Metadata extraction failed.")
 
     return metadata
@@ -555,12 +592,15 @@ async def extract_abstracts_batch(
 
     for file, cid in zip(files, ids):
         contents = await file.read()
-        print(
-            f"DEBUG: Processing file '{file.filename}' ({len(contents)} bytes) for citation {cid}"
+        logger.debug(
+            "Processing file '%s' (%s bytes) for citation %s",
+            file.filename,
+            len(contents),
+            cid,
         )
 
         if len(contents) == 0:
-            print(f"DEBUG: Warning - file '{file.filename}' is empty!")
+            logger.debug("Warning - file '%s' is empty!", file.filename)
             results.append(
                 {
                     "citation_id": cid.strip(),
@@ -646,6 +686,7 @@ else:
     async def dev_root():
         return HTMLResponse(
             "<p>This is the Citadel API (development mode). "
-            'Open the app at <a href="http://localhost:3000">http://localhost:3000</a>. '
+            f'Open the app at <a href="http://localhost:{frontend_port}">'
+            f"http://localhost:{frontend_port}</a>. "
             'API docs are at <a href="/docs">/docs</a>.</p>'
         )

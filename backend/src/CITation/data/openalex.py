@@ -4,10 +4,13 @@ https://docs.openalex.org/api-entities/works
 All requests go through the cache, which also spaces them out per host.
 """
 
+import logging
 import os
 
 from .. import cache
 from .normalize import normalize_doi
+
+logger = logging.getLogger(__name__)
 
 URL = "https://api.openalex.org/works"
 CHUNK_SIZE = 100  # max OR'd ids per ids.openalex filter
@@ -82,28 +85,25 @@ class OpenAlexClient:
         if response.status_code == 429:
             self.unavailable = True
             hint = "" if self.auth else " Set OPENALEX_API_KEY to use your own budget."
-            print(
-                "WARNING: OpenAlex refused the request (429), skipping OpenAlex for "
-                f"the rest of this run.{hint} Response: {response.text[:200]}"
-            )
+            logger.warning("OpenAlex rate limited this analysis (HTTP 429).%s", hint)
             return None
         response.raise_for_status()
         return response.json()
 
     def search_title(self, title):
         """Best title match, or None."""
-        print(f"DEBUG: Fetching OpenAlex details for title: {title}")
+        logger.debug("Fetching OpenAlex details for title: %s", title)
         try:
             data = self._get({"filter": f"title.search:{title}", "per-page": 1})
             if data is None:
                 return None
             if data.get("results"):
-                print("DEBUG: Received OpenAlex data:", data["results"][0])
+                logger.debug("Received OpenAlex data: %s", data["results"][0])
                 return data["results"][0]
-            print("DEBUG: No results found on OpenAlex for title:", title)
+            logger.debug("No results found on OpenAlex for title: %s", title)
             return None
         except Exception as e:
-            print(f"DEBUG: OpenAlex API request failed for title {title}: {e}")
+            logger.debug("OpenAlex API request failed for title %s: %s", title, e)
             return None
 
     def lookup_by_dois(self, parsed_data):
@@ -114,12 +114,12 @@ class OpenAlexClient:
             if normalize_doi(p.get("doi")) and p.get("ref_id")
         }
         if not doi_to_ref:
-            print("DEBUG: No DOIs found for OpenAlex batch lookup")
+            logger.debug("No DOIs found for OpenAlex batch lookup")
             return {}
 
         results = {}
         dois = list(doi_to_ref)
-        print(f"DEBUG: OpenAlex batch lookup for {len(dois)} DOIs...")
+        logger.debug("OpenAlex batch lookup for %s DOIs...", len(dois))
 
         for i in range(0, len(dois), DOI_BATCH_SIZE):
             batch = dois[i : i + DOI_BATCH_SIZE]
@@ -133,13 +133,15 @@ class OpenAlexClient:
                     ref_id = doi_to_ref.get(normalize_doi(work.get("doi")))
                     if ref_id:
                         results[ref_id] = work
-                        print(
-                            f"DEBUG: Found OpenAlex data for ref {ref_id} via batch DOI lookup"
+                        logger.debug(
+                            "Found OpenAlex data for ref %s via batch DOI lookup", ref_id
                         )
             except Exception as e:
-                print(f"DEBUG: OpenAlex batch DOI lookup failed: {e}")
+                logger.debug("OpenAlex batch DOI lookup failed: %s", e)
 
-        print(f"DEBUG: OpenAlex batch lookup found {len(results)}/{len(dois)} papers")
+        logger.debug(
+            "OpenAlex batch lookup found %s/%s papers", len(results), len(dois)
+        )
         return results
 
     def get_works(self, work_ids):
@@ -155,12 +157,16 @@ class OpenAlexClient:
             data = self._get(params)
             if data is None:
                 return None
-            print(
-                f"DEBUG: Received {len(data['results'])} OpenAlex works for {len(short_ids)} ids"
+            logger.debug(
+                "Received %s OpenAlex works for %s ids",
+                len(data["results"]),
+                len(short_ids),
             )
             return data["results"]
         except Exception as e:
-            print(
-                f"DEBUG: Error fetching OpenAlex work details for {len(short_ids)} ids: {e}"
+            logger.debug(
+                "Error fetching OpenAlex work details for %s ids: %s",
+                len(short_ids),
+                e,
             )
             return None

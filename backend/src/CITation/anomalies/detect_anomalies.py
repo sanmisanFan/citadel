@@ -1,4 +1,8 @@
+import logging
+
 from .issues import IssueIds, make_issue, short_title
+
+logger = logging.getLogger(__name__)
 
 
 # Lowercase tokens that look like sentence terminators but aren't. The
@@ -262,7 +266,7 @@ def update_anomalous_with_hop1_sccs(
         for cited_paper_id in issue["paper"]:
             citation = citations.get(cited_paper_id)
             if citation is None:
-                print(f"Warning: Citation {cited_paper_id} not found. Skipping.")
+                logger.warning("Citation %s not found. Skipping.", cited_paper_id)
                 continue
             self_ids, ring_ids = ring_members(
                 citation, author_to_group, manuscript_authors
@@ -272,8 +276,11 @@ def update_anomalous_with_hop1_sccs(
             if ring_ids:
                 options["citationRing"] = True
             if self_ids or ring_ids:
-                print(
-                    f"{cited_paper_id}: ring members on the manuscript {self_ids}, others {ring_ids}."
+                logger.debug(
+                    "%s: ring members on the manuscript %s, others %s.",
+                    cited_paper_id,
+                    self_ids,
+                    ring_ids,
                 )
     return anomalous_data
 
